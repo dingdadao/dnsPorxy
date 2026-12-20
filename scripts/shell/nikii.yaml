@@ -123,7 +123,7 @@ sniffer:
   force-domain:
     - "+.v2ex.com"
   skip-domain:
-    - "rule-set:private_domain"
+    - "geosite:private"
     - "rule-set:cn_domain"        # v4 的 "rule-set:a,b" 只有第一项生效，必须拆行
     - "+.push.apple.com"
     - "+.apple.com"
@@ -193,7 +193,7 @@ dns:
 
   nameserver-policy:
     # 国内 + 内网：走 30，污染与否无所谓
-    "rule-set:private_domain":
+    "geosite:private":
       - udp://10.0.0.30:53
     "rule-set:cn_domain":
       - udp://10.0.0.30:53
@@ -1137,7 +1137,6 @@ rules:
   # 学术
   - RULE-SET,scholar,📚 学术
   # 国内 AI（走直连更快）
-  - RULE-SET,ai_cn_alias,🀄 AI-国内
   # 国内视频（B站/爱奇艺/优酷等，直连）
   - RULE-SET,cn_media,🎬 国内视频
   # 补充官方缺失的 AI 服务
@@ -1153,7 +1152,7 @@ rules:
   - DOMAIN-SUFFIX,android.clients.google.com,🍀 Google
   # ① 内网
   - RULE-SET,private_ip,直连,no-resolve
-  - RULE-SET,private_domain,直连
+  - GEOSITE,private,直连
 
   # ② 拦截
   - RULE-SET,ads,REJECT
@@ -1164,18 +1163,18 @@ rules:
 
   # ④ 强制代理覆盖（必须排在国内集合之前，否则会被 cn_domain 判直连）
   - RULE-SET,ai_custom,🤖 AI-国际
-  - RULE-SET,ai_cn,🀄 AI-国内
+  - GEOSITE,category-ai-cn,🀄 AI-国内
+
+  # ④' 不该走代理的：BT/PT、NTP（排在国内直连之前，避免被 cn_domain 抢走）
+  - GEOSITE,category-pt,⛔ BT/PT
+  - GEOSITE,category-public-tracker,⛔ BT/PT
+  - GEOSITE,category-ntp,⏱ NTP
 
   # ⑤ 国内直连
   - RULE-SET,apple_domain,🍎 Apple
   - RULE-SET,cn_cdn_full,直连
   - RULE-SET,cn_domain,直连
   - RULE-SET,DirectConnection_text,直连
-
-  # ④' 不该走代理的：BT/PT、NTP
-  - RULE-SET,bt_pt,⛔ BT/PT
-  - RULE-SET,bt_tracker,⛔ BT/PT
-  - RULE-SET,ntp,⏱ NTP
 
   - RULE-SET,CustomProxy_text,🌻 CustomProxy
 
@@ -1187,14 +1186,14 @@ rules:
   - RULE-SET,ai_gemini,🤖 AI-国际
   - RULE-SET,ai_perplexity,🤖 AI-国际
   - RULE-SET,ai_cursor,🤖 AI-国际
-  - RULE-SET,ai_copilot,🤖 AI-国际
+  - GEOSITE,github-copilot,🤖 AI-国际
   - RULE-SET,google_domain,🍀 Google
   - RULE-SET,google_ip,🍀 Google
   - RULE-SET,netflix_domain,🎥 NETFLIX
   - RULE-SET,onedrive_domain,🐬 OneDrive
   - RULE-SET,microsoft_domain,🪟 Microsoft
   - RULE-SET,tiktok_domain,🎵 TikTok
-  - RULE-SET,speedtest_domain,✈️ Speedtest
+  - GEOSITE,ookla-speedtest,✈️ Speedtest
   - RULE-SET,paypal_domain,💶 PayPal
   - RULE-SET,JpGx_text,🇯🇵 日本刮削
   - RULE-SET,NoJpGx_text,🇯🇵 NO日本刮削
@@ -1202,15 +1201,15 @@ rules:
   - RULE-SET,game_steam,🎮 游戏
   - RULE-SET,game_epic,🎮 游戏
   - RULE-SET,game_ps,🎮 游戏
-  - RULE-SET,game_xbox,🎮 游戏
+  - GEOSITE,xbox,🎮 游戏
   - RULE-SET,game_nintendo,🎮 游戏
-  - RULE-SET,game_global,🎮 游戏
+  - GEOSITE,category-games-!cn,🎮 游戏
   - RULE-SET,sns_discord,💬 社交通讯
   - RULE-SET,sns_whatsapp,💬 社交通讯
   - RULE-SET,sns_line,💬 社交通讯
   - RULE-SET,sns_slack,💬 社交通讯
   - RULE-SET,sns_zoom,💬 社交通讯
-  - RULE-SET,sns_global,💬 社交通讯
+  - GEOSITE,category-social-media-!cn,💬 社交通讯
   # Facebook 系（Meta）：单独归类到社交通讯，避免落 MATCH 跟 AI 组混一起
   - DOMAIN-SUFFIX,facebook.com,💬 社交通讯
   - DOMAIN-SUFFIX,facebook.net,💬 社交通讯
@@ -1225,11 +1224,11 @@ rules:
   - RULE-SET,media_disney,📺 流媒体
   - RULE-SET,media_prime,📺 流媒体
   - RULE-SET,media_spotify,📺 流媒体
-  - RULE-SET,netdisk_global,☁️ 网盘
-  - RULE-SET,anticensorship,🛡 反审查
+  - GEOSITE,category-netdisk-!cn,☁️ 网盘
+  - GEOSITE,category-anticensorship,🛡 反审查
 
   # ⑦ 兜底
-  - RULE-SET,gfw_domain,🚀 默认代理
+  - GEOSITE,geolocation-!cn,🚀 默认代理
   - RULE-SET,cloudflare_ip,☁️ Cloudflare,no-resolve
   - RULE-SET,cn_ip,直连,no-resolve
   - MATCH,🐟 漏网之鱼
@@ -1254,19 +1253,13 @@ rule-providers:
   onedrive_alias: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_onedrive.mrs"}
   amazon_alias: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_amazon.mrs"}
   scholar: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-scholar-!cn.mrs"}
-  ai_cn_alias: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-ai-cn.mrs"}
   cn_media: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-media-cn.mrs"}
   ai_global: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-ai-!cn.mrs"}
   tracker_alias: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_tracker.mrs"}
   games_full: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-games.mrs"}
-  games_global: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-games-!cn.mrs"}
-  sns_global_alias: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-social-media-!cn.mrs"}
-  netdisk_global_alias: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-netdisk-!cn.mrs"}
-  anticensorship_alias: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-anticensorship.mrs"}
   # mrs（预编译，加载最快）
   private_ip: {type: file, behavior: ipcidr, format: mrs, path: "/etc/nikki/run/rules-local/geoip_private.mrs"}
   cn_ip: {type: file, behavior: ipcidr, format: mrs, path: "/etc/nikki/run/rules-local/geoip_cn.mrs"}
-  private_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_private.mrs"}
   ads: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-ads-all.mrs"}
   apple_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_apple.mrs"}
   cn_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_cn.mrs"}
@@ -1279,9 +1272,7 @@ rule-providers:
   paypal_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_paypal.mrs"}
   onedrive_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_onedrive.mrs"}
   microsoft_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_microsoft@cn.mrs"}
-  speedtest_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_ookla-speedtest.mrs"}
   tiktok_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_tiktok.mrs"}
-  gfw_domain: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_gfw.mrs"}
   google_ip: {type: file, behavior: ipcidr, format: mrs, path: "/etc/nikki/run/rules-local/geoip_google.mrs"}
   netflix_ip: {type: file, behavior: ipcidr, format: mrs, path: "/etc/nikki/run/rules-local/geoip_netflix.mrs"}
   cloudflare_ip: {type: file, behavior: ipcidr, format: mrs, path: "/etc/nikki/run/rules-local/geoip_cloudflare.mrs"}
@@ -1291,32 +1282,22 @@ rule-providers:
   ai_gemini: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_google-gemini.mrs"}
   ai_perplexity: { <<: *domain, url: "https://githubotc.dension.dpdns.org/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/perplexity.mrs" }
   ai_cursor: { <<: *domain, url: "https://githubotc.dension.dpdns.org/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cursor.mrs" }
-  ai_copilot: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_github-copilot.mrs"}
   game_steam: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_steam.mrs"}
   game_epic: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_epicgames.mrs"}
   game_ps: { <<: *domain, url: "https://githubotc.dension.dpdns.org/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/playstation.mrs" }
-  game_xbox: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_xbox.mrs"}
   game_nintendo: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_nintendo.mrs"}
-  game_global: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-games-!cn.mrs"}
   sns_discord: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_discord.mrs"}
   sns_whatsapp: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_whatsapp.mrs"}
   sns_line: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_line.mrs"}
   sns_slack: { <<: *domain, url: "https://githubotc.dension.dpdns.org/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/slack.mrs" }
   sns_zoom: { <<: *domain, url: "https://githubotc.dension.dpdns.org/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/zoom.mrs" }
-  sns_global: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-social-media-!cn.mrs"}
   media_hbo: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_hbo.mrs"}
   media_disney: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_disney.mrs"}
   media_prime: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_primevideo.mrs"}
   media_spotify: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_spotify.mrs"}
-  netdisk_global: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-netdisk-!cn.mrs"}
-  anticensorship: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-anticensorship.mrs"}
-  ntp: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-ntp.mrs"}
-  bt_pt: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-pt.mrs"}
-  bt_tracker: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-public-tracker.mrs"}
   telegram_ip: { <<: *ip, url: "https://githubotc.dension.dpdns.org/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.mrs" }
   # 本地清单（远程版，push 即全设备同步）
   ai_custom: { <<: *domain, format: text, url: "https://githubotc.dension.dpdns.org/https://raw.githubusercontent.com/dingdadao/dnsPorxy/refs/heads/master/scripts/shell/ai-custom.list" }
-  ai_cn: {type: file, behavior: domain, format: mrs, path: "/etc/nikki/run/rules-local/geosite_category-ai-cn.mrs"}
 
   # 自建 / 第三方 yaml（无 mrs 版本，体积小）
   cn_cdn_full: { <<: *class, url: "https://raw.githubusercontent.com/dingdadao/cosDnaPorxy/refs/heads/master/scripts/shell/rules/ChinaMedia.yaml" }
