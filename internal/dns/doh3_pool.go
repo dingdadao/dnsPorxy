@@ -2,7 +2,6 @@ package dns
 
 import (
 	"crypto/tls"
-	"log"
 	"net/http"
 	"sync"
 	"time"
@@ -11,69 +10,48 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-// DoH3ConnPool DoH3 连接池
+// DoH3ConnPool DoH3 连接池：HTTP/3 原生多路复用，每个上游复用单个 *http.Client/*http3.Transport，
+// 避免并发淘汰误关正在使用的 QUIC 连接与无谓断开空闲连接。
 type DoH3ConnPool struct {
-	mu               sync.RWMutex
-	clients          map[string][]*http.Client
-	maxClients       int
-	timeout          time.Duration
-	clientsPerServer int
+	mu      sync.RWMutex
+	clients map[string]*http.Client
+	timeout time.Duration
 
 	metrics struct {
 		TotalClientsCreated int64
 		TotalClientsClosed  int64
 		TotalClientsUsed    int64
-		ActiveClients       int64
 	}
 }
 
 // NewDoH3ConnPool 创建新的 DoH3 连接池
 func NewDoH3ConnPool() *DoH3ConnPool {
-	pool := &DoH3ConnPool{
-		clients:          make(map[string][]*http.Client),
-		maxClients:       20,
-		timeout:          90 * time.Second,
-		clientsPerServer: 3,
+	return &DoH3ConnPool{
+		clients: make(map[string]*http.Client),
+		timeout: 90 * time.Second,
 	}
-	go pool.healthCheckRoutine()
-	return pool
 }
 
-// GetClient 获取 DoH3 客户端
+// GetClient 获取指定上游的共享 DoH3 客户端
 func (p *DoH3ConnPool) GetClient(server string) *http.Client {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if clientList, ok := p.clients[server]; ok && len(clientList) > 0 {
-		client := clientList[len(clientList)-1]
-		clientList = append([]*http.Client{client}, clientList[:len(clientList)-1]...)
-		p.clients[server] = clientList
+	p.mu.RLock()
+	client, ok := p.clients[server]
+	p.mu.RUnlock()
+	if ok {
+		p.mu.Lock()
 		p.metrics.TotalClientsUsed++
-		p.metrics.ActiveClients++
+		p.mu.Unlock()
 		return client
 	}
 
-	if clientList, ok := p.clients[server]; ok && len(clientList) >= p.clientsPerServer {
-		if tr, ok := clientList[0].Transport.(*http3.Transport); ok {
-			_ = tr.Close()
-		}
-		clientList = clientList[1:]
-		p.clients[server] = clientList
-		p.metrics.TotalClientsClosed++
-		if p.metrics.ActiveClients > 0 {
-			p.metrics.ActiveClients--
-		}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if client, ok := p.clients[server]; ok {
+		p.metrics.TotalClientsUsed++
+		return client
 	}
 
-	totalClients := 0
-	for _, clientList := range p.clients {
-		totalClients += len(clientList)
-	}
-	if totalClients >= p.maxClients {
-		p.cleanupOldClients()
-	}
-
-	client := &http.Client{
+	client = &http.Client{
 		Timeout: p.timeout,
 		Transport: &http3.Transport{
 			TLSClientConfig: &tls.Config{
@@ -86,101 +64,37 @@ func (p *DoH3ConnPool) GetClient(server string) *http.Client {
 			DisableCompression: true,
 		},
 	}
-
-	if _, ok := p.clients[server]; !ok {
-		p.clients[server] = []*http.Client{}
-	}
-	p.clients[server] = append(p.clients[server], client)
+	p.clients[server] = client
 	p.metrics.TotalClientsCreated++
-	p.metrics.ActiveClients++
+	p.metrics.TotalClientsUsed++
 	return client
 }
 
-// cleanupOldClients 清理旧客户端
-func (p *DoH3ConnPool) cleanupOldClients() {
-	var maxServer string
-	maxClients := 0
-	for server, clientList := range p.clients {
-		if len(clientList) > maxClients {
-			maxServer = server
-			maxClients = len(clientList)
-		}
-	}
-	if maxServer == "" {
-		return
-	}
-	clientList := p.clients[maxServer]
-	if len(clientList) > 0 {
-		if tr, ok := clientList[0].Transport.(*http3.Transport); ok {
-			_ = tr.Close()
-		}
-		clientList = clientList[1:]
-		log.Printf("[DoH3连接池] 清理旧客户端: %s", maxServer)
-		p.metrics.TotalClientsClosed++
-		if p.metrics.ActiveClients > 0 {
-			p.metrics.ActiveClients--
-		}
-		if len(clientList) == 0 {
-			delete(p.clients, maxServer)
-		} else {
-			p.clients[maxServer] = clientList
-		}
-	}
-}
-
-// Close 关闭连接池
+// Close 关闭连接池中的所有 Transport（幂等）
 func (p *DoH3ConnPool) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, clientList := range p.clients {
-		for _, client := range clientList {
-			if tr, ok := client.Transport.(*http3.Transport); ok {
-				_ = tr.Close()
-			}
-		}
-	}
-	p.clients = make(map[string][]*http.Client)
-}
+	clients := p.clients
+	p.clients = make(map[string]*http.Client)
+	p.metrics.TotalClientsClosed += int64(len(clients))
+	p.mu.Unlock()
 
-// healthCheckRoutine 健康检查
-func (p *DoH3ConnPool) healthCheckRoutine() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		p.mu.Lock()
-		for server, clientList := range p.clients {
-			for i := len(clientList) - 1; i >= 0; i-- {
-				client := clientList[i]
-				client.CloseIdleConnections()
-				_ = i
-			}
-			if len(clientList) == 0 {
-				delete(p.clients, server)
-			} else {
-				p.clients[server] = clientList
-			}
+	for _, client := range clients {
+		if tr, ok := client.Transport.(*http3.Transport); ok {
+			_ = tr.Close()
 		}
-		p.mu.Unlock()
 	}
 }
 
 // GetMetrics 获取指标
 func (p *DoH3ConnPool) GetMetrics() map[string]interface{} {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	totalClients := 0
-	for _, clientList := range p.clients {
-		totalClients += len(clientList)
-	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return map[string]interface{}{
-		"total_clients":      totalClients,
-		"active_clients":     p.metrics.ActiveClients,
-		"total_created":      p.metrics.TotalClientsCreated,
-		"total_closed":       p.metrics.TotalClientsClosed,
-		"total_used":         p.metrics.TotalClientsUsed,
-		"max_clients":        p.maxClients,
-		"client_timeout":     p.timeout.String(),
-		"clients_per_server": p.clientsPerServer,
-		"servers_count":      len(p.clients),
+		"total_clients":  len(p.clients),
+		"total_created":  p.metrics.TotalClientsCreated,
+		"total_closed":   p.metrics.TotalClientsClosed,
+		"total_used":     p.metrics.TotalClientsUsed,
+		"client_timeout": p.timeout.String(),
+		"servers_count":  len(p.clients),
 	}
 }

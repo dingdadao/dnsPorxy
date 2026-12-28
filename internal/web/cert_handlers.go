@@ -1,11 +1,14 @@
 package web
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -69,7 +72,7 @@ func (s *Server) handleUploadCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	name, certPEM, keyPEM, err := s.parseCertUpload(r)
+	name, certPEM, keyPEM, err := s.parseCertUpload(w, r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -103,12 +106,16 @@ func (s *Server) handleDeleteCert(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := r.PathValue("name")
-	if name == "" {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("证书名称不能为空"))
+	if err := dns.ValidateCertName(name); err != nil {
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
 
 	if err := cs.DeleteCert(name); err != nil {
+		if errors.Is(err, dns.ErrCertNotFound) {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -119,6 +126,8 @@ func (s *Server) handleDeleteCert(w http.ResponseWriter, r *http.Request) {
 			"name":  name,
 			"error": err.Error(),
 		})
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("证书文件已删除，但数据库记录删除失败: %w", err))
+		return
 	}
 
 	s.logger.Info("📜 [证书已删除] ", map[string]interface{}{
@@ -156,6 +165,12 @@ func (s *Server) handleReloadCerts(w http.ResponseWriter, r *http.Request) {
 		persisted++
 	}
 
+	// 将扫描结果热加载进内存（使 SSH 放入的新证书/续期证书立即生效）
+	if err := cs.LoadRecords(scanned); err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Errorf("证书热加载失败: %w", err))
+		return
+	}
+
 	s.logger.Info("📜 [证书目录已重扫] ", map[string]interface{}{
 		"rule":      "CERTS_RELOADED",
 		"scanned":   len(scanned),
@@ -173,6 +188,14 @@ func (s *Server) handleCertDeployConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if cfg.WebhookToken == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":    false,
+			"error": "未配置 webhook_token",
+		})
+		return
+	}
+
 	host := r.Host
 	if r.URL.Host != "" {
 		host = r.URL.Host
@@ -181,7 +204,7 @@ func (s *Server) handleCertDeployConfig(w http.ResponseWriter, r *http.Request) 
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	webhookURL := fmt.Sprintf("%s://%s/api/certs/deploy?token=%s", scheme, host, cfg.WebhookToken)
+	webhookURL := fmt.Sprintf("%s://%s/api/certs/deploy?token=%s", scheme, host, url.QueryEscape(cfg.WebhookToken))
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":           true,
@@ -211,7 +234,14 @@ func (s *Server) handleCertDeploy(w http.ResponseWriter, r *http.Request) {
 		writeDeployError(w, http.StatusForbidden, "未配置 webhook_token")
 		return
 	}
-	if r.URL.Query().Get("token") != cfg.WebhookToken {
+	// 支持 Authorization: Bearer <token> 或 ?token=（恒定时间比较防时序侧信道）
+	token := ""
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		token = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	} else {
+		token = r.URL.Query().Get("token")
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(cfg.WebhookToken)) != 1 {
 		writeDeployError(w, http.StatusUnauthorized, "无效的 token")
 		return
 	}
@@ -222,8 +252,14 @@ func (s *Server) handleCertDeploy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxCertBodyBytes))
+	r.Body = http.MaxBytesReader(w, r.Body, maxCertBodyBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeDeployError(w, http.StatusRequestEntityTooLarge, "请求体超出 4MB 上限")
+			return
+		}
 		writeDeployError(w, http.StatusBadRequest, "读取请求体失败")
 		return
 	}
@@ -246,6 +282,10 @@ func (s *Server) handleCertDeploy(w http.ResponseWriter, r *http.Request) {
 	}
 	if name == "" {
 		writeDeployError(w, http.StatusBadRequest, "缺少 name 或 domain 字段")
+		return
+	}
+	if err := dns.ValidateCertName(name); err != nil {
+		writeDeployError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -340,20 +380,31 @@ func certRecordToConfig(r dns.CertRecord) config.CertRecord {
 }
 
 // parseCertUpload 解析上传请求，返回 name/certPEM/keyPEM
-func (s *Server) parseCertUpload(r *http.Request) (string, []byte, []byte, error) {
+func (s *Server) parseCertUpload(w http.ResponseWriter, r *http.Request) (string, []byte, []byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxCertBodyBytes)
 	contentType := r.Header.Get("Content-Type")
 	if strings.HasPrefix(contentType, "multipart/form-data") {
 		if err := r.ParseMultipartForm(maxCertBodyBytes); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return "", nil, nil, fmt.Errorf("上传文件超出 4MB 上限")
+			}
 			return "", nil, nil, fmt.Errorf("解析 multipart 失败: %w", err)
 		}
 		name := strings.TrimSpace(r.FormValue("name"))
-		certB64 := r.FormValue("cert")
-		keyB64 := r.FormValue("key")
-		certPEM, err := decodeCertField(certB64)
+		certRaw, err := readMultipartOrValue(r, "cert")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("读取 cert 字段失败: %w", err)
+		}
+		keyRaw, err := readMultipartOrValue(r, "key")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("读取 key 字段失败: %w", err)
+		}
+		certPEM, err := decodeCertField(certRaw)
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("cert 字段解码失败: %w", err)
 		}
-		keyPEM, err := decodeCertField(keyB64)
+		keyPEM, err := decodeCertField(keyRaw)
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("key 字段解码失败: %w", err)
 		}
@@ -361,8 +412,12 @@ func (s *Server) parseCertUpload(r *http.Request) (string, []byte, []byte, error
 	}
 
 	// JSON 或 form-urlencoded
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxCertBodyBytes))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return "", nil, nil, fmt.Errorf("请求体超出 4MB 上限")
+		}
 		return "", nil, nil, fmt.Errorf("读取请求体失败: %w", err)
 	}
 
@@ -384,6 +439,19 @@ func (s *Server) parseCertUpload(r *http.Request) (string, []byte, []byte, error
 		return "", nil, nil, fmt.Errorf("key 字段解码失败: %w", err)
 	}
 	return strings.TrimSpace(req.Name), certPEM, keyPEM, nil
+}
+
+// readMultipartOrValue 优先读取 multipart 文件上传，未提供文件时回退读取表单文本值
+func readMultipartOrValue(r *http.Request, field string) (string, error) {
+	if f, _, err := r.FormFile(field); err == nil {
+		defer f.Close()
+		data, rerr := io.ReadAll(io.LimitReader(f, maxCertBodyBytes))
+		if rerr != nil {
+			return "", rerr
+		}
+		return string(data), nil
+	}
+	return r.FormValue(field), nil
 }
 
 // decodeCertField 解码证书/私钥字段：支持裸 PEM 或 base64

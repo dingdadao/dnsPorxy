@@ -2,21 +2,31 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dnsPorxy/internal/config"
 	"dnsPorxy/internal/dns"
+	"dnsPorxy/internal/metrics"
 	"dnsPorxy/internal/querylog"
 	"dnsPorxy/internal/utils"
+)
+
+const (
+	maxJSONBodyBytes = 1 << 20 // 1 MiB
+	secretSentinel   = "********"
 )
 
 //go:embed admin.html
@@ -40,6 +50,7 @@ type Server struct {
 
 	webTLS bool // 是否以 HTTPS 服务 Web 管理端（需证书可用，否则回退明文）
 
+	mu     sync.RWMutex
 	srv    *http.Server // HTTP 监听（web_addr）
 	ln     net.Listener
 	tlsSrv *http.Server // HTTPS 监听（web_tls_addr，webTLS 且证书可用时启动）
@@ -58,29 +69,149 @@ func NewServer(store *config.Store, logger *utils.EnhancedLogger, getHandler fun
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", s.handleIndex)
-	mux.HandleFunc("GET /api/config", s.handleGetConfig)
-	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
-	mux.HandleFunc("POST /api/restart", s.handleRestart)
-	mux.HandleFunc("POST /api/lists/{index}/refresh", s.handleRefreshSplitList)
-	mux.HandleFunc("GET /api/logs", s.handleQueryLogs)
-	mux.HandleFunc("GET /api/logs/stats", s.handleQueryLogStats)
-	mux.HandleFunc("GET /api/overrides", s.handleListOverrides)
-	mux.HandleFunc("POST /api/overrides", s.handleAddOverride)
-	mux.HandleFunc("PUT /api/overrides/{id}", s.handleUpdateOverride)
-	mux.HandleFunc("DELETE /api/overrides/{id}", s.handleDeleteOverride)
+	// 探针端点（免鉴权）
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	mux.HandleFunc("GET /metrics", s.withAdminAuth(s.handleMetrics))
 
-	// 证书管理 API
-	mux.HandleFunc("GET /api/certs", s.handleListCerts)
-	mux.HandleFunc("POST /api/certs", s.handleUploadCert)
-	mux.HandleFunc("DELETE /api/certs/{name}", s.handleDeleteCert)
-	mux.HandleFunc("POST /api/certs/reload", s.handleReloadCerts)
-	mux.HandleFunc("GET /api/certs/deploy-config", s.handleCertDeployConfig)
+	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /api/config", s.withAdminAuth(s.handleGetConfig))
+	mux.HandleFunc("PUT /api/config", s.withAdminAuth(s.withCSRF(s.withJSONContentType(s.handlePutConfig))))
+	mux.HandleFunc("POST /api/restart", s.withAdminAuth(s.withCSRF(s.handleRestart)))
+	mux.HandleFunc("POST /api/lists/{index}/refresh", s.withAdminAuth(s.withCSRF(s.handleRefreshSplitList)))
+	mux.HandleFunc("GET /api/logs", s.withAdminAuth(s.handleQueryLogs))
+	mux.HandleFunc("GET /api/logs/stats", s.withAdminAuth(s.handleQueryLogStats))
+	mux.HandleFunc("GET /api/overrides", s.withAdminAuth(s.handleListOverrides))
+	mux.HandleFunc("POST /api/overrides", s.withAdminAuth(s.withCSRF(s.withJSONContentType(s.handleAddOverride))))
+	mux.HandleFunc("PUT /api/overrides/{id}", s.withAdminAuth(s.withCSRF(s.withJSONContentType(s.handleUpdateOverride))))
+	mux.HandleFunc("DELETE /api/overrides/{id}", s.withAdminAuth(s.withCSRF(s.handleDeleteOverride)))
+
+	// 证书管理 API（webhook 部署自带 token 鉴权，不走管理端 CSRF）
+	mux.HandleFunc("GET /api/certs", s.withAdminAuth(s.handleListCerts))
+	mux.HandleFunc("POST /api/certs", s.withAdminAuth(s.withCSRF(s.handleUploadCert)))
+	mux.HandleFunc("DELETE /api/certs/{name}", s.withAdminAuth(s.withCSRF(s.handleDeleteCert)))
+	mux.HandleFunc("POST /api/certs/reload", s.withAdminAuth(s.withCSRF(s.handleReloadCerts)))
+	mux.HandleFunc("GET /api/certs/deploy-config", s.withAdminAuth(s.handleCertDeployConfig))
 	mux.HandleFunc("POST /api/certs/deploy", s.handleCertDeploy)
 
-	s.srv = &http.Server{Handler: mux}
-	s.tlsSrv = &http.Server{Handler: mux}
+	s.srv = newHardenedHTTPServer(mux)
+	s.tlsSrv = newHardenedHTTPServer(mux)
 	return s
+}
+
+func newHardenedHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
+func (s *Server) activeAuthToken() string {
+	if env := strings.TrimSpace(os.Getenv("DNSPROXY_WEB_TOKEN")); env != "" {
+		return env
+	}
+	if s.store == nil {
+		return ""
+	}
+	cfg, err := s.store.LoadConfig()
+	if err != nil || cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.WebAuthToken)
+}
+
+func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		expected := s.activeAuthToken()
+		if expected == "" {
+			next(w, r)
+			return
+		}
+		got := ""
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			got = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		} else if hdr := strings.TrimSpace(r.Header.Get("X-Auth-Token")); hdr != "" {
+			got = hdr
+		} else if c, err := r.Cookie("dnsproxy_auth"); err == nil {
+			got = strings.TrimSpace(c.Value)
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="dnsproxy-admin"`)
+			writeError(w, http.StatusUnauthorized, fmt.Errorf("未授权：请提供有效的管理端访问令牌"))
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) withCSRF(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if secFetch := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); secFetch == "cross-site" {
+			writeError(w, http.StatusForbidden, fmt.Errorf("拒绝跨站请求"))
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+				writeError(w, http.StatusForbidden, fmt.Errorf("拒绝非同源请求"))
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) withJSONContentType(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if ct != "" && !strings.HasPrefix(ct, "application/json") {
+			writeError(w, http.StatusUnsupportedMediaType, fmt.Errorf("Content-Type 必须为 application/json"))
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ok"})
+}
+
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s.getHandler == nil || s.getHandler() == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"status": "not_ready", "reason": "dns_handler_nil"})
+		return
+	}
+	if s.store != nil {
+		if _, err := s.store.LoadConfig(); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"status": "not_ready", "reason": "config_store_error"})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "ready"})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	var cacheSnap metrics.CacheSnapshot
+	if s.getHandler != nil {
+		if h := s.getHandler(); h != nil && h.GetCacheManager() != nil {
+			if st := h.GetCacheManager().GetStats(false); st != nil {
+				cacheSnap.Entries = st.Size
+				cacheSnap.MemoryBytes = int64(st.Size) * 376
+			}
+		}
+	}
+	var qlogDropped int64
+	if s.queryLog != nil {
+		if d, ok := s.queryLog.Stats()["dropped"].(int64); ok {
+			qlogDropped = d
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	metrics.Default.WritePrometheus(w, cacheSnap, qlogDropped)
 }
 
 // SetWebTLS 设置是否以 HTTPS 服务 Web 管理端。启用后若证书存储不可用或无证书，
@@ -94,7 +225,9 @@ func (s *Server) Start(httpAddr, tlsAddr string) error {
 	if err != nil {
 		return fmt.Errorf("Web管理端HTTP监听失败: %w", err)
 	}
+	s.mu.Lock()
 	s.ln = ln
+	s.mu.Unlock()
 
 	go func() {
 		serveErr := s.srv.Serve(ln)
@@ -136,7 +269,9 @@ func (s *Server) Start(httpAddr, tlsAddr string) error {
 				})
 				break
 			}
+			s.mu.Lock()
 			s.tlsLn = tlsLn
+			s.mu.Unlock()
 			// 复用证书存储的 SNI 选择与热加载（与 DoH 一致），证书交给 GetCertificate 处理
 			s.tlsSrv.TLSConfig = certStore.TLSConfig()
 			go func() {
@@ -161,18 +296,34 @@ func (s *Server) Start(httpAddr, tlsAddr string) error {
 
 // Addr 返回实际监听地址
 func (s *Server) Addr() string {
-	if s.ln == nil {
+	s.mu.RLock()
+	ln := s.ln
+	s.mu.RUnlock()
+	if ln == nil {
 		return ""
 	}
-	return s.ln.Addr().String()
+	return ln.Addr().String()
 }
 
 // Shutdown 优雅关闭 Web 管理端（HTTP 与 HTTPS）
 func (s *Server) Shutdown(ctx context.Context) error {
+	var tlsErr error
 	if s.tlsSrv != nil {
-		_ = s.tlsSrv.Shutdown(ctx)
+		tlsErr = s.tlsSrv.Shutdown(ctx)
 	}
-	return s.srv.Shutdown(ctx)
+	httpErr := s.srv.Shutdown(ctx)
+	s.mu.Lock()
+	if s.tlsLn != nil && tlsErr != nil {
+		_ = s.tlsLn.Close()
+	}
+	if s.ln != nil && httpErr != nil {
+		_ = s.ln.Close()
+	}
+	s.mu.Unlock()
+	if httpErr != nil {
+		return httpErr
+	}
+	return tlsErr
 }
 
 // handleIndex 管理页面
@@ -183,25 +334,51 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Write(data)
 }
 
-// handleGetConfig 获取当前配置
+// handleGetConfig 获取当前配置（敏感令牌脱敏）
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, err := s.store.LoadConfig()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"config": cfg.ToJSON()})
+	out := cfg.ToJSON()
+	if out.WebhookToken != "" {
+		out.WebhookToken = secretSentinel
+	}
+	if out.WebAuthToken != "" {
+		out.WebAuthToken = secretSentinel
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"config": out})
 }
 
 // handlePutConfig 保存配置并热更新
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var j config.ConfigJSON
 	if err := json.NewDecoder(r.Body).Decode(&j); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("请求体超出 1MB 上限"))
+			return
+		}
 		writeError(w, http.StatusBadRequest, fmt.Errorf("请求体解析失败: %w", err))
 		return
+	}
+
+	// 若前端回传的是脱敏占位符，保留库中原有令牌，避免误清空
+	if existing, err := s.store.LoadConfig(); err == nil && existing != nil {
+		if j.WebhookToken == secretSentinel {
+			j.WebhookToken = existing.WebhookToken
+		}
+		if j.WebAuthToken == secretSentinel {
+			j.WebAuthToken = existing.WebAuthToken
+		}
 	}
 
 	cfg, err := j.ToConfig()
@@ -484,8 +661,14 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 
 // handleAddOverride 新增域名篡改记录
 func (s *Server) handleAddOverride(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var o config.Override
 	if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("请求体超出 1MB 上限"))
+			return
+		}
 		writeError(w, http.StatusBadRequest, fmt.Errorf("请求体解析失败: %w", err))
 		return
 	}
@@ -509,13 +692,19 @@ func (s *Server) handleAddOverride(w http.ResponseWriter, r *http.Request) {
 
 // handleUpdateOverride 更新域名篡改记录
 func (s *Server) handleUpdateOverride(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var o config.Override
 	if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Errorf("请求体超出 1MB 上限"))
+			return
+		}
 		writeError(w, http.StatusBadRequest, fmt.Errorf("请求体解析失败: %w", err))
 		return
 	}
-	var id int64
-	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err != nil {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("无效的ID"))
 		return
 	}
@@ -539,8 +728,8 @@ func (s *Server) handleUpdateOverride(w http.ResponseWriter, r *http.Request) {
 
 // handleDeleteOverride 删除域名篡改记录
 func (s *Server) handleDeleteOverride(w http.ResponseWriter, r *http.Request) {
-	var id int64
-	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err != nil {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("无效的ID"))
 		return
 	}

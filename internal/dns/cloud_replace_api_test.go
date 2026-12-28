@@ -66,6 +66,9 @@ func TestParseReplaceAPIIPs(t *testing.T) {
 // newReplaceAPIServer 启动固定返回 body 的假接口，并返回累计请求数读取函数
 func newReplaceAPIServer(t *testing.T, body string) (string, func() int) {
 	t.Helper()
+	prev := replaceAPIClientOpts
+	replaceAPIClientOpts.AllowPrivateIPs = true
+	t.Cleanup(func() { replaceAPIClientOpts = prev })
 	var mu sync.Mutex
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

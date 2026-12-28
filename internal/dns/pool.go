@@ -23,6 +23,8 @@ type DoTConnPool struct {
 	conns    map[string][]*DoTConn
 	maxConns int
 	timeout  time.Duration
+	stopOnce sync.Once
+	stopCh   chan struct{}
 
 	// resolver 用于解析 DoT 服务器主机名。
 	// 默认 nil 时走系统 /etc/resolv.conf；DNS 服务器自身解析上游不应依赖系统 DNS，
@@ -63,6 +65,7 @@ func NewDoTConnPool() *DoTConnPool {
 		conns:    make(map[string][]*DoTConn),
 		maxConns: 20,              // 增加每个服务器的最大连接数到20
 		timeout:  4 * time.Second, // 空闲连接过期时间：实测阿里 DoT 空闲约 5s 即 EOF 断开，取 4s 保证只复用仍然存活的连接，避免复用死连接
+		stopCh:   make(chan struct{}),
 	}
 
 	// 启动健康检查协程
@@ -419,8 +422,11 @@ func (p *DoTConnPool) DiscardConn(conn *DoTConn) {
 	}
 }
 
-// Close 关闭连接池中的所有连接
+// Close 关闭连接池中的所有连接并停止探活协程（幂等）
 func (p *DoTConnPool) Close() {
+	if p.stopCh != nil {
+		p.stopOnce.Do(func() { close(p.stopCh) })
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -442,88 +448,81 @@ func (c *DoTConn) Close() {
 	}
 }
 
-// healthCheckRoutine 健康检查协程
+// healthCheckRoutine 健康检查协程（锁内摘取空闲连接快照，锁外执行网络探活，避免单节点黑洞阻塞全局 DoT）
 func (p *DoTConnPool) healthCheckRoutine() {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		p.mu.Lock()
-		for server, connList := range p.conns {
-			for i := len(connList) - 1; i >= 0; i-- {
-				conn := connList[i]
-				// 只检查空闲连接
-				if !conn.inUse {
-					// 检查连接是否过期
-					if time.Since(conn.lastUsed) > p.timeout {
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case <-ticker.C:
+			var toProbe []*DoTConn
+			var toClose []*DoTConn
+			now := time.Now()
+
+			p.mu.Lock()
+			for server, connList := range p.conns {
+				for i := len(connList) - 1; i >= 0; i-- {
+					conn := connList[i]
+					if conn.inUse {
+						continue
+					}
+					// 先摘离池子，避免探活期间被业务 goroutine 取走并发写
+					connList = append(connList[:i], connList[i+1:]...)
+					if now.Sub(conn.lastUsed) > p.timeout {
 						log.Printf("[DoT连接池] 健康检查：连接已过期，关闭: %s", server)
-						conn.Close()
+						toClose = append(toClose, conn)
 						p.metrics.TotalConnsClosed++
-						if p.metrics.ActiveConns > 0 {
-							p.metrics.ActiveConns--
-						}
-						// 从列表中移除
-						connList = append(connList[:i], connList[i+1:]...)
 					} else {
-						// 尝试发送一个简单的DNS查询来检查连接是否健康
-						// 注意：写入后必须读取并丢弃响应，否则残留数据会污染
-						// 下一次真实查询的 ReadMsg；且能确认对端仍存活。
-						// 用常见公网域名而非 healthcheck.local.：部分 DoT 上游
-						// 对未知 TLD 直接断开连接，导致健康检查误杀正常连接。
-						req := new(dns.Msg)
-						req.SetQuestion("www.baidu.com.", dns.TypeA)
-						req.RecursionDesired = true
-
-						// 使用连接发送查询
-						dnsConn := &dns.Conn{Conn: conn.tlsConn}
-						err := dnsConn.SetDeadline(time.Now().Add(2 * time.Second))
-						if err != nil {
-							log.Printf("[DoT连接池] 健康检查：设置超时失败: %v", err)
-							conn.Close()
-							p.metrics.TotalConnsClosed++
-							if p.metrics.ActiveConns > 0 {
-								p.metrics.ActiveConns--
-							}
-							connList = append(connList[:i], connList[i+1:]...)
-							continue
-						}
-
-						err = dnsConn.WriteMsg(req)
-						if err != nil {
-							log.Printf("[DoT连接池] 健康检查：写入失败: %v, 关闭连接: %s", err, server)
-							conn.Close()
-							p.metrics.TotalConnsClosed++
-							if p.metrics.ActiveConns > 0 {
-								p.metrics.ActiveConns--
-							}
-							connList = append(connList[:i], connList[i+1:]...)
-							continue
-						}
-
-						// 读取并丢弃响应，避免脏数据留在读缓冲
-						if _, err := dnsConn.ReadMsg(); err != nil {
-							log.Printf("[DoT连接池] 健康检查：读取响应失败: %v, 关闭连接: %s", err, server)
-							conn.Close()
-							p.metrics.TotalConnsClosed++
-							if p.metrics.ActiveConns > 0 {
-								p.metrics.ActiveConns--
-							}
-							connList = append(connList[:i], connList[i+1:]...)
-							continue
-						}
-						// 恢复读/写超时
-						conn.tlsConn.SetDeadline(time.Time{})
+						conn.inUse = true
+						toProbe = append(toProbe, conn)
 					}
 				}
+				if len(connList) == 0 {
+					delete(p.conns, server)
+				} else {
+					p.conns[server] = connList
+				}
 			}
-			if len(connList) == 0 {
-				delete(p.conns, server)
-			} else {
-				p.conns[server] = connList
+			p.mu.Unlock()
+
+			for _, conn := range toClose {
+				conn.Close()
+			}
+			for _, conn := range toProbe {
+				if probeDoTConn(conn) {
+					p.PutConn(conn)
+				} else {
+					p.mu.Lock()
+					p.metrics.TotalConnsClosed++
+					p.mu.Unlock()
+					conn.Close()
+				}
 			}
 		}
-		p.mu.Unlock()
 	}
+}
+
+func probeDoTConn(conn *DoTConn) bool {
+	req := new(dns.Msg)
+	req.SetQuestion("www.baidu.com.", dns.TypeA)
+	req.RecursionDesired = true
+
+	dnsConn := &dns.Conn{Conn: conn.tlsConn}
+	if err := dnsConn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return false
+	}
+	if err := dnsConn.WriteMsg(req); err != nil {
+		return false
+	}
+	resp, err := dnsConn.ReadMsg()
+	if err != nil || resp == nil || resp.Id != req.Id {
+		return false
+	}
+	_ = conn.tlsConn.SetDeadline(time.Time{})
+	return true
 }
 
 // GetMetrics 获取连接池指标
@@ -559,7 +558,9 @@ type UDPConnPool struct {
 	timeout  time.Duration
 
 	// 监控指标
-	metrics struct {
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	metrics  struct {
 		TotalClientsCreated int64
 		TotalClientsClosed  int64
 		TotalClientsReused  int64
@@ -581,6 +582,7 @@ func NewUDPConnPool() *UDPConnPool {
 		clients:  make(map[string][]*UDPClientInfo),
 		maxConns: 50,               // 限制最大连接数
 		timeout:  60 * time.Second, // 连接超时时间
+		stopCh:   make(chan struct{}),
 	}
 
 	// 启动健康检查协程
@@ -727,6 +729,9 @@ func (p *UDPConnPool) cleanupOldConnections() {
 
 // Close 关闭连接池中的所有连接
 func (p *UDPConnPool) Close() {
+	if p.stopCh != nil {
+		p.stopOnce.Do(func() { close(p.stopCh) })
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -738,32 +743,29 @@ func (p *UDPConnPool) healthCheckRoutine() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		p.mu.Lock()
-		for addr, clientList := range p.clients {
-			for i := len(clientList) - 1; i >= 0; i-- {
-				clientInfo := clientList[i]
-				// 只检查空闲客户端
-				if !clientInfo.inUse {
-					// 检查客户端是否过期
-					if time.Since(clientInfo.lastUsed) > p.timeout {
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case <-ticker.C:
+			p.mu.Lock()
+			for addr, clientList := range p.clients {
+				for i := len(clientList) - 1; i >= 0; i-- {
+					clientInfo := clientList[i]
+					if !clientInfo.inUse && time.Since(clientInfo.lastUsed) > p.timeout {
 						log.Printf("[UDP连接池] 健康检查：客户端已过期，删除: %s", addr)
-						// 从列表中移除
 						clientList = append(clientList[:i], clientList[i+1:]...)
 						p.metrics.TotalClientsClosed++
-						if p.metrics.ActiveClients > 0 {
-							p.metrics.ActiveClients--
-						}
 					}
 				}
+				if len(clientList) == 0 {
+					delete(p.clients, addr)
+				} else {
+					p.clients[addr] = clientList
+				}
 			}
-			if len(clientList) == 0 {
-				delete(p.clients, addr)
-			} else {
-				p.clients[addr] = clientList
-			}
+			p.mu.Unlock()
 		}
-		p.mu.Unlock()
 	}
 }
 
@@ -798,6 +800,8 @@ type TCPConnPool struct {
 	clients  map[string][]*TCPClientInfo
 	maxConns int
 	timeout  time.Duration
+	stopOnce sync.Once
+	stopCh   chan struct{}
 
 	// 监控指标
 	metrics struct {
@@ -814,6 +818,7 @@ func NewTCPConnPool() *TCPConnPool {
 		clients:  make(map[string][]*TCPClientInfo),
 		maxConns: 50,               // 限制最大连接数
 		timeout:  60 * time.Second, // 连接超时时间
+		stopCh:   make(chan struct{}),
 	}
 
 	// 启动健康检查协程
@@ -967,6 +972,9 @@ func (p *TCPConnPool) cleanupOldConnections() {
 
 // Close 关闭连接池中的所有连接
 func (p *TCPConnPool) Close() {
+	if p.stopCh != nil {
+		p.stopOnce.Do(func() { close(p.stopCh) })
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -978,32 +986,29 @@ func (p *TCPConnPool) healthCheckRoutine() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		p.mu.Lock()
-		for addr, clientList := range p.clients {
-			for i := len(clientList) - 1; i >= 0; i-- {
-				clientInfo := clientList[i]
-				// 只检查空闲客户端
-				if !clientInfo.inUse {
-					// 检查客户端是否过期
-					if time.Since(clientInfo.lastUsed) > p.timeout {
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case <-ticker.C:
+			p.mu.Lock()
+			for addr, clientList := range p.clients {
+				for i := len(clientList) - 1; i >= 0; i-- {
+					clientInfo := clientList[i]
+					if !clientInfo.inUse && time.Since(clientInfo.lastUsed) > p.timeout {
 						log.Printf("[TCP连接池] 健康检查：客户端已过期，删除: %s", addr)
-						// 从列表中移除
 						clientList = append(clientList[:i], clientList[i+1:]...)
 						p.metrics.TotalClientsClosed++
-						if p.metrics.ActiveClients > 0 {
-							p.metrics.ActiveClients--
-						}
 					}
 				}
+				if len(clientList) == 0 {
+					delete(p.clients, addr)
+				} else {
+					p.clients[addr] = clientList
+				}
 			}
-			if len(clientList) == 0 {
-				delete(p.clients, addr)
-			} else {
-				p.clients[addr] = clientList
-			}
+			p.mu.Unlock()
 		}
-		p.mu.Unlock()
 	}
 }
 
@@ -1032,189 +1037,87 @@ func (p *TCPConnPool) GetMetrics() map[string]interface{} {
 
 // ===== DoH 连接池实现 =====
 
-// DoHConnPool DoH连接池
+// DoHConnPool DoH连接池：HTTP/2 原生多路复用，每个上游复用单个 *http.Client/*http.Transport，
+// 避免并发淘汰误关正在使用的连接与无谓断开空闲连接。
 type DoHConnPool struct {
-	mu               sync.RWMutex
-	clients          map[string][]*http.Client
-	maxClients       int
-	timeout          time.Duration
-	clientsPerServer int
+	mu      sync.RWMutex
+	clients map[string]*http.Client
+	timeout time.Duration
 
 	// 监控指标
 	metrics struct {
 		TotalClientsCreated int64
 		TotalClientsClosed  int64
 		TotalClientsUsed    int64
-		ActiveClients       int64
 	}
 }
 
 // NewDoHConnPool 创建新的DoH连接池
 func NewDoHConnPool() *DoHConnPool {
-	pool := &DoHConnPool{
-		clients:          make(map[string][]*http.Client),
-		maxClients:       50,               // 总客户端数上限
-		timeout:          90 * time.Second, // 增加超时时间到90秒
-		clientsPerServer: 5,                // 每个服务器最多5个客户端
+	return &DoHConnPool{
+		clients: make(map[string]*http.Client),
+		timeout: 90 * time.Second,
 	}
-
-	// 启动健康检查协程
-	go pool.healthCheckRoutine()
-
-	return pool
 }
 
-// GetClient 获取DoH客户端
+// GetClient 获取指定上游的共享DoH客户端
 func (p *DoHConnPool) GetClient(server string) *http.Client {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// 检查现有客户端
-	if clientList, ok := p.clients[server]; ok && len(clientList) > 0 {
-		// 简单轮询选择客户端
-		client := clientList[len(clientList)-1]
-		// 将选中的客户端移到列表开头，实现简单的轮询
-		clientList = append([]*http.Client{client}, clientList[:len(clientList)-1]...)
-		p.clients[server] = clientList
+	p.mu.RLock()
+	client, ok := p.clients[server]
+	p.mu.RUnlock()
+	if ok {
+		p.mu.Lock()
 		p.metrics.TotalClientsUsed++
-		p.metrics.ActiveClients++
+		p.mu.Unlock()
 		return client
 	}
 
-	// 检查服务器客户端数，如果超过限制则清理旧客户端
-	if clientList, ok := p.clients[server]; ok && len(clientList) >= p.clientsPerServer {
-		// 清理最旧的客户端
-		clientList[0].CloseIdleConnections()
-		clientList = clientList[1:]
-		p.clients[server] = clientList
-		p.metrics.TotalClientsClosed++
-		if p.metrics.ActiveClients > 0 {
-			p.metrics.ActiveClients--
-		}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if client, ok := p.clients[server]; ok {
+		p.metrics.TotalClientsUsed++
+		return client
 	}
 
-	// 检查总连接池大小，如果超过限制则清理旧客户端
-	totalClients := 0
-	for _, clientList := range p.clients {
-		totalClients += len(clientList)
-	}
-	if totalClients >= p.maxClients {
-		p.cleanupOldClients()
-	}
-
-	// 创建新的HTTP客户端，启用连接复用
-	client := &http.Client{
+	client = &http.Client{
 		Timeout: p.timeout,
 		Transport: &http.Transport{
-			MaxIdleConns:        200,              // 增加最大空闲连接数
-			MaxIdleConnsPerHost: 20,               // 增加每个主机的最大空闲连接数
-			IdleConnTimeout:     90 * time.Second, // 增加空闲连接超时时间
-			TLSHandshakeTimeout: 10 * time.Second, // 增加TLS握手超时
+			MaxIdleConns:        200,
+			MaxIdleConnsPerHost: 20,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
 			DisableCompression:  true,
 		},
 	}
-
-	// 添加到客户端列表
-	if _, ok := p.clients[server]; !ok {
-		p.clients[server] = []*http.Client{}
-	}
-	p.clients[server] = append(p.clients[server], client)
+	p.clients[server] = client
 	p.metrics.TotalClientsCreated++
-	p.metrics.ActiveClients++
+	p.metrics.TotalClientsUsed++
 	return client
 }
 
-// cleanupOldClients 清理旧客户端
-func (p *DoHConnPool) cleanupOldClients() {
-	// 简单策略：找到客户端数最多的服务器，清理一个客户端
-	var maxServer string
-	maxClients := 0
-
-	for server, clientList := range p.clients {
-		if len(clientList) > maxClients {
-			maxServer = server
-			maxClients = len(clientList)
-		}
-	}
-
-	if maxServer != "" {
-		clientList := p.clients[maxServer]
-		if len(clientList) > 0 {
-			// 清理最旧的客户端
-			clientList[0].CloseIdleConnections()
-			clientList = clientList[1:]
-			log.Printf("[DoH连接池] 清理旧客户端: %s", maxServer)
-			p.metrics.TotalClientsClosed++
-			if p.metrics.ActiveClients > 0 {
-				p.metrics.ActiveClients--
-			}
-			if len(clientList) == 0 {
-				delete(p.clients, maxServer)
-			} else {
-				p.clients[maxServer] = clientList
-			}
-		}
-	}
-}
-
-// Close 关闭连接池中的所有客户端
+// Close 关闭连接池中的所有客户端（幂等）
 func (p *DoHConnPool) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	clients := p.clients
+	p.clients = make(map[string]*http.Client)
+	p.metrics.TotalClientsClosed += int64(len(clients))
+	p.mu.Unlock()
 
-	for _, clientList := range p.clients {
-		for _, client := range clientList {
-			client.CloseIdleConnections()
-		}
-	}
-	p.clients = make(map[string][]*http.Client)
-}
-
-// healthCheckRoutine 健康检查协程
-func (p *DoHConnPool) healthCheckRoutine() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		p.mu.Lock()
-		for server, clientList := range p.clients {
-			for i := len(clientList) - 1; i >= 0; i-- {
-				client := clientList[i]
-				// 关闭空闲连接，保持连接池健康
-				client.CloseIdleConnections()
-				// 这里可以添加更复杂的健康检查逻辑
-				// 例如，发送一个简单的HTTP请求来检查连接是否有效
-			}
-			if len(clientList) == 0 {
-				delete(p.clients, server)
-			} else {
-				p.clients[server] = clientList
-			}
-		}
-		p.mu.Unlock()
+	for _, client := range clients {
+		client.CloseIdleConnections()
 	}
 }
 
 // GetMetrics 获取连接池指标
 func (p *DoHConnPool) GetMetrics() map[string]interface{} {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// 计算当前客户端数
-	totalClients := 0
-	for _, clientList := range p.clients {
-		totalClients += len(clientList)
-	}
-
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return map[string]interface{}{
-		"total_clients":      totalClients,
-		"active_clients":     p.metrics.ActiveClients,
-		"total_created":      p.metrics.TotalClientsCreated,
-		"total_closed":       p.metrics.TotalClientsClosed,
-		"total_used":         p.metrics.TotalClientsUsed,
-		"max_clients":        p.maxClients,
-		"client_timeout":     p.timeout.String(),
-		"clients_per_server": p.clientsPerServer,
-		"servers_count":      len(p.clients),
+		"total_clients":  len(p.clients),
+		"total_created":  p.metrics.TotalClientsCreated,
+		"total_closed":   p.metrics.TotalClientsClosed,
+		"total_used":     p.metrics.TotalClientsUsed,
+		"client_timeout": p.timeout.String(),
+		"servers_count":  len(p.clients),
 	}
 }

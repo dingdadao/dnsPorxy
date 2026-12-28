@@ -3,9 +3,11 @@
 # 用法: bash deploy_remote.sh
 # 不做哈希强校验：待部署文件的 sha256 只打印出来供人工核对。
 # 若上传不完整导致起不来，末尾的自检会报失败，可用同目录的 dnsproxy.bak.<时间戳> 回滚。
-set -u
+set -uo pipefail
 DIR=/opt/dnsProxy
 NEW="$DIR/dnsproxy.new"
+EXPECTED_SHA256="${EXPECTED_SHA256:-}"
+KEEP_BACKUPS="${KEEP_BACKUPS:-5}"
 PASS=0; FAIL=0
 ok(){ PASS=$((PASS+1)); echo "  ✔ $1"; }
 bad(){ FAIL=$((FAIL+1)); echo "  ✘ $1"; }
@@ -28,7 +30,7 @@ PY
 cd "$DIR" || { echo "无法进入 $DIR"; exit 1; }
 
 # 监听地址以配置库为准，避免与生产实际配置脱节
-WEB_ADDR=$(read_cfg web_addr); [ -n "$WEB_ADDR" ] || WEB_ADDR=":8880"
+WEB_ADDR=$(read_cfg web_addr); [ -n "$WEB_ADDR" ] || WEB_ADDR="127.0.0.1:8880"
 LISTEN_PORT=$(read_cfg listen_port); [ -n "$LISTEN_PORT" ] || LISTEN_PORT=53
 WEB_PORT=${WEB_ADDR##*:}
 WEB_HOST=${WEB_ADDR%:*}
@@ -39,11 +41,16 @@ echo "    web_addr=$WEB_ADDR  listen_port=$LISTEN_PORT（探测 $WEB_HOST:$WEB_P
 echo "== 校验上传文件 =="
 if [ ! -f "$NEW" ]; then bad "缺少 $NEW（请先 scp 上传）"; exit 1; fi
 ok "待部署文件: $NEW ($(wc -c <"$NEW") 字节)"
-echo "    sha256: $(sha256sum "$NEW" | awk '{print $1}')"
+ACTUAL_SHA=$(sha256sum "$NEW" | awk '{print $1}')
+echo "    sha256: $ACTUAL_SHA"
+if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA256" ]; then
+  bad "sha256 不匹配！期望 $EXPECTED_SHA256，实际 $ACTUAL_SHA"
+  exit 1
+fi
 
 BIN="$DIR/dnsproxy"
 if [ ! -f "$BIN" ]; then
-  BIN=$(systemctl show -p ExecStart --value dnsproxy | grep -o '/[^ ]*dnsproxy' | head -1)
+  BIN=$(systemctl show -p ExecStart --value dnsproxy | grep -o '/[^ ;]*dnsproxy' | head -1)
 fi
 [ -n "$BIN" ] && [ -f "$BIN" ]; chk $? "定位现有二进制: $BIN"
 [ -f "$BIN" ] || exit 1
@@ -51,9 +58,28 @@ fi
 echo "== 备份并覆盖 =="
 echo "重启前 MainPID=$(systemctl show -p MainPID --value dnsproxy)"
 STAMP=$(date +%Y%m%d%H%M%S)
-cp -a "$BIN" "$BIN.bak.$STAMP"; chk $? "已备份 $BIN.bak.$STAMP"
-install -m 755 "$NEW" "$BIN"; chk $? "覆盖 $BIN"
+BAK="$BIN.bak.$STAMP"
+if ! cp -a "$BIN" "$BAK"; then
+  bad "备份失败: $BAK"
+  exit 1
+fi
+ok "已备份 $BAK"
+if ! install -m 755 "$NEW" "$BIN"; then
+  bad "覆盖 $BIN 失败，中止部署"
+  exit 1
+fi
+ok "覆盖 $BIN"
 rm -f "$NEW"
+
+rollback(){
+  echo "== 自检失败，回滚到 $BAK =="
+  if [ -f "$BAK" ] && install -m 755 "$BAK" "$BIN"; then
+    systemctl restart dnsproxy || true
+    echo "已回滚并重启 dnsproxy"
+  else
+    echo "警告：回滚失败，请手工恢复 $BAK"
+  fi
+}
 
 echo "== 重启服务 =="
 systemctl restart dnsproxy; chk $? "systemctl restart dnsproxy"
@@ -76,17 +102,16 @@ echo "== 端口与解析 =="
 list_un | grep -q ":$LISTEN_PORT "; chk $? "$LISTEN_PORT UDP 监听"
 list_tn | grep -q ":$LISTEN_PORT "; chk $? "$LISTEN_PORT TCP 监听"
 list_tn | grep -q ":$WEB_PORT "; chk $? "$WEB_PORT TCP 监听"
-dig +short +time=3 +tries=1 @127.0.0.1 -p "$LISTEN_PORT" www.baidu.com >/dev/null 2>&1; chk $? "dig @127.0.0.1 -p $LISTEN_PORT www.baidu.com"
-HTTP=$(curl -s -o /dev/null -w '%{http_code}' "http://$WEB_HOST:$WEB_PORT/"); [ "$HTTP" = "200" ]; chk $? "$WEB_PORT 首页 HTTP $HTTP"
+DIG_OUT=$(dig +noall +comments +answer +time=3 +tries=1 @127.0.0.1 -p "$LISTEN_PORT" www.baidu.com 2>&1)
+echo "$DIG_OUT" | grep -q "status: NOERROR" && echo "$DIG_OUT" | grep -qE "[[:space:]]IN[[:space:]]+(A|AAAA|CNAME)[[:space:]]"; chk $? "dig www.baidu.com NOERROR 且有答案"
+HTTP=$(curl -s -o /dev/null -w '%{http_code}' "http://$WEB_HOST:$WEB_PORT/healthz"); [ "$HTTP" = "200" ]; chk $? "$WEB_PORT /healthz HTTP $HTTP"
+HOME_HTTP=$(curl -s -o /dev/null -w '%{http_code}' "http://$WEB_HOST:$WEB_PORT/"); [ "$HOME_HTTP" = "200" ]; chk $? "$WEB_PORT 首页 HTTP $HOME_HTTP"
 
-echo "== 解析日志（本次新增） =="
-if ls "$DIR"/data/query_log.db >/dev/null 2>&1; then
-  ok "日志库已生成: $(ls -l "$DIR"/data/query_log.db* | tr '\n' ' ')"
-else
-  bad "未生成 $DIR/data/query_log.db"
-fi
-LCODE=$(curl -s -o /dev/null -w '%{http_code}' "http://$WEB_HOST:$WEB_PORT/api/logs?limit=3"); [ "$LCODE" = "200" ]; chk $? "GET /api/logs HTTP $LCODE"
-echo "--- /api/logs 样本 ---"
-curl -s "http://$WEB_HOST:$WEB_PORT/api/logs?limit=3"
-echo
+# 仅保留最近 KEEP_BACKUPS 份备份
+ls -1t "$BIN".bak.* 2>/dev/null | tail -n +"$((KEEP_BACKUPS + 1))" | xargs -r rm -f
+
 echo "== 结果: $PASS 通过 / $FAIL 失败 =="
+if [ "$FAIL" -gt 0 ]; then
+  rollback
+  exit 1
+fi

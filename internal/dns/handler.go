@@ -10,9 +10,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dnsPorxy/internal/config"
+	"dnsPorxy/internal/metrics"
 	"dnsPorxy/internal/querylog"
 	"dnsPorxy/internal/source"
 	"dnsPorxy/internal/utils"
@@ -85,15 +87,17 @@ type RefactoredHandler struct {
 	// 入站加密与客户端维度分流
 	certStore          *CertStore
 	clientGroupMatcher *ClientGroupMatcher
+	guard              *InboundGuard
 
 	// 并发 miss 合并：同一 scope+域名+qtype+模式+上游集合的回源只发一次
 	upstreamFlight singleflight.Group
 
 	// 运营商段库（按运营商自动分组的数据来源）
-	ispDB          *source.DB // nil 表示当前未启用运营商识别
-	ispDBDir       string     // 已加载的段库目录，用于识别目录变更
-	sourceAutoStop func()     // 段库定时更新停止函数；nil 表示未启用
-	sourceAutoKey  string     // 已生效的自动更新参数（baseURL|hours），用于识别参数变更
+	sourceMu       sync.Mutex
+	ispDB          atomic.Pointer[source.DB] // nil 表示当前未启用运营商识别
+	ispDBDir       string                    // 已加载的段库目录，用于识别目录变更
+	sourceAutoStop func()                    // 段库定时更新停止函数；nil 表示未启用
+	sourceAutoKey  string                    // 已生效的自动更新参数（baseURL|hours），用于识别参数变更
 
 	// 解析日志（进程级，独立于处理器生命周期，可为 nil 表示不记录）
 	queryLog *querylog.Store
@@ -226,8 +230,9 @@ func NewRefactoredHandler(cfg *config.Config, logger *utils.EnhancedLogger, qlog
 	// 初始化本地域名篡改匹配器（最高优先级）
 	handler.overrideMatcher = NewOverrideMatcher(logger)
 
-	// 初始化客户端分组匹配器
+	// 初始化客户端分组匹配器与入站防护（allow_acls / RRL / UDP 反放大）
 	handler.clientGroupMatcher = NewClientGroupMatcher(cfg.ISPGroups, cfg.CustomGroups)
+	handler.guard = NewInboundGuard(cfg)
 
 	// 可选：加载运营商段库，为"按运营商自动分组"提供支持。
 	// 即使目录为空/首次部署也注入空库（全部落 other），并在配置了更新间隔时触发首次下载。
@@ -304,7 +309,11 @@ func (h *RefactoredHandler) ApplyConfig(cfg *config.Config) bool {
 	h.cloudDetector.SetReplaceDomains(cfg.ReplaceCFDomain, cfg.ReplaceAWSDomain)
 	h.cloudDetector.SetReplaceDomainsAll(allReplaceDomains(cfg))
 	h.matcherHandler.UpdateConfig(cfg)
+	h.fileLoader.UpdateConfig(cfg)
 	h.clientGroupMatcher.UpdateGroups(cfg.ISPGroups, cfg.CustomGroups)
+	if h.guard != nil {
+		h.guard.UpdateConfig(cfg)
+	}
 	sourceChanged := h.syncSourceDB(cfg) // 运营商识别开关/段库目录可热切换
 	h.Logger.SetLevel(cfg.LogLevel)
 	if h.queryLog != nil {
@@ -324,6 +333,12 @@ func (h *RefactoredHandler) ApplyConfig(cfg *config.Config) bool {
 	// 替换接口地址/条数变更后同理：缓存里还是旧接口给出的替换 IP
 	// 客户端分组变更同理：不同分组可能得到不同上游，旧缓存会串味
 	if splitListsRoutingChanged(old.SplitLists, cfg.SplitLists) || old.IPPrefer != cfg.IPPrefer ||
+		old.DNSMode != cfg.DNSMode || old.BackupDNS != cfg.BackupDNS ||
+		!slices.Equal(old.Upstream, cfg.Upstream) ||
+		old.EnableCloudflareCheck != cfg.EnableCloudflareCheck ||
+		old.EnableAWSCheck != cfg.EnableAWSCheck ||
+		old.ReplaceCFDomain != cfg.ReplaceCFDomain ||
+		old.ReplaceAWSDomain != cfg.ReplaceAWSDomain ||
 		old.ReplaceCFAPI != cfg.ReplaceCFAPI || old.ReplaceAPICount != cfg.ReplaceAPICount ||
 		clientGroupsRoutingChanged(old, cfg) || sourceChanged {
 		h.cacheManager.Clear()
@@ -342,6 +357,7 @@ func (h *RefactoredHandler) ApplyConfig(cfg *config.Config) bool {
 	return old.ListenPort != cfg.ListenPort ||
 		old.WebAddr != cfg.WebAddr ||
 		old.LogFormat != cfg.LogFormat ||
+		hasModernProtocols(old.Upstream) != hasModernProtocols(cfg.Upstream) ||
 		old.Cache.MaxItems != cfg.Cache.MaxItems ||
 		old.Cache.MaxAsyncWorkers != cfg.Cache.MaxAsyncWorkers ||
 		splitListsNeedRestart(old.SplitLists, cfg.SplitLists) ||
@@ -417,13 +433,18 @@ func clientGroupsRoutingChanged(old, cur *config.Config) bool {
 // 返回是否发生了影响匹配结果的变化（调用方据此清空缓存，避免旧 scope 的缓存串味）。
 // 该函数同时用于启动与 ApplyConfig，保证两条路径行为一致。
 func (h *RefactoredHandler) syncSourceDB(cfg *config.Config) bool {
+	h.sourceMu.Lock()
+	defer h.sourceMu.Unlock()
+
 	enabled := cfg.SourceEnabled && cfg.SourceDBDir != ""
 	changed := false
 
 	// 1. 需要卸载段库：识别被关闭，或段库目录变更（旧库对应的 IP 段已失效）
-	if h.ispDB != nil && (!enabled || h.ispDBDir != cfg.SourceDBDir) {
-		h.stopSourceAutoUpdate()
-		h.ispDB = nil
+	curDB := h.ispDB.Load()
+	if curDB != nil && (!enabled || h.ispDBDir != cfg.SourceDBDir) {
+		h.stopSourceAutoUpdateLocked()
+		h.ispDB.Store(nil)
+		curDB = nil
 		h.ispDBDir = ""
 		h.clientGroupMatcher.SetISPLookup(nil)
 		changed = true
@@ -440,7 +461,7 @@ func (h *RefactoredHandler) syncSourceDB(cfg *config.Config) bool {
 	}
 
 	// 3. 首次启用，或目录变更后重建段库
-	if h.ispDB == nil {
+	if curDB == nil {
 		db := source.New()
 		if err := source.ReloadFromDir(db, cfg.SourceDBDir); err != nil {
 			h.Logger.Warn("⚠️ [运营商段库目录不可用，将全部归入「其他」] ", map[string]interface{}{
@@ -449,7 +470,8 @@ func (h *RefactoredHandler) syncSourceDB(cfg *config.Config) bool {
 				"error": err.Error(),
 			})
 		}
-		h.ispDB = db
+		h.ispDB.Store(db)
+		curDB = db
 		h.ispDBDir = cfg.SourceDBDir
 		h.clientGroupMatcher.SetISPLookup(db)
 		changed = true
@@ -461,10 +483,10 @@ func (h *RefactoredHandler) syncSourceDB(cfg *config.Config) bool {
 		key = fmt.Sprintf("%s|%d", cfg.SourceBaseURL, cfg.SourceUpdateHours)
 	}
 	if h.sourceAutoKey != key {
-		h.stopSourceAutoUpdate()
+		h.stopSourceAutoUpdateLocked()
 		if key != "" {
 			h.sourceAutoStop = source.AutoUpdate(
-				h.ispDB, cfg.SourceBaseURL, cfg.SourceDBDir,
+				curDB, cfg.SourceBaseURL, cfg.SourceDBDir,
 				time.Duration(cfg.SourceUpdateHours)*time.Hour,
 				func(err error) {
 					h.Logger.Warn("⚠️ [运营商来源库自动更新失败] ", map[string]interface{}{
@@ -494,6 +516,12 @@ func (h *RefactoredHandler) syncSourceDB(cfg *config.Config) bool {
 
 // stopSourceAutoUpdate 停止段库定时更新任务（幂等）
 func (h *RefactoredHandler) stopSourceAutoUpdate() {
+	h.sourceMu.Lock()
+	defer h.sourceMu.Unlock()
+	h.stopSourceAutoUpdateLocked()
+}
+
+func (h *RefactoredHandler) stopSourceAutoUpdateLocked() {
 	if h.sourceAutoStop != nil {
 		h.sourceAutoStop()
 		h.sourceAutoStop = nil
@@ -546,6 +574,7 @@ func splitListsRoutingChanged(old, cur []config.SplitList) bool {
 		if a.Invert != b.Invert || a.Enabled != b.Enabled || a.ECS != b.ECS ||
 			a.DomainFile != b.DomainFile || a.DomainURL != b.DomainURL ||
 			a.DNSMode != b.DNSMode || a.IPPrefer != b.IPPrefer ||
+			a.EnableCloudCheck != b.EnableCloudCheck || a.QueryTimeout != b.QueryTimeout ||
 			!slices.Equal(a.DNS, b.DNS) {
 			return true
 		}
@@ -580,14 +609,32 @@ func (h *RefactoredHandler) buildRoute(w dns.ResponseWriter, domain, scope strin
 	}
 }
 
+func remoteNetwork(w dns.ResponseWriter) string {
+	if w == nil || w.RemoteAddr() == nil {
+		return ""
+	}
+	return w.RemoteAddr().Network()
+}
+
+func remoteAddrStr(w dns.ResponseWriter) string {
+	if w == nil || w.RemoteAddr() == nil {
+		return ""
+	}
+	return w.RemoteAddr().String()
+}
+
 func (h *RefactoredHandler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
+	serveStart := time.Now()
+	defer func() {
+		metrics.Default.ObserveQueryDuration(time.Since(serveStart))
+	}()
 	// panic恢复机制
 	defer func() {
 		if r := recover(); r != nil {
 			h.Logger.Error("💥 [DNS处理panic] ", map[string]interface{}{
 				"rule":        "DNS_HANDLER_PANIC",
 				"panic_msg":   fmt.Sprintf("%v", r),
-				"client_addr": w.RemoteAddr().String(),
+				"client_addr": remoteAddrStr(w),
 				"stack_trace": string(debug.Stack()),
 			})
 			// 发送错误响应
@@ -632,69 +679,106 @@ func (h *RefactoredHandler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 
+	// EDNS 版本协商：仅支持 EDNS version 0，高版本回 BADVERS（RFC 6891 §6.1.3）
+	if opt := req.IsEdns0(); opt != nil && opt.Version() > 0 {
+		resp := &dns.Msg{}
+		resp.SetRcode(req, dns.RcodeBadVers)
+		resp.SetEdns0(1232, false)
+		_ = w.WriteMsg(resp)
+		return
+	}
+
 	q := req.Question[0]
 
-	// 域名合法性检查：非法域名回FORMERR，绝不静默丢弃让客户端空等
+	// 域名合法性检查：根域 "." 合法，其余非法域名回 FORMERR，绝不静默丢弃让客户端空等
 	domain := strings.ToLower(strings.TrimSuffix(q.Name, "."))
-	if _, ok := dns.IsDomainName(domain); !ok {
-		h.Logger.Warn("⚠️ 非法域名请求", map[string]interface{}{
-			"domain": domain,
-		})
-		h.sendErrorResponse(w, req, dns.RcodeFormatError)
-		return
+	if q.Name != "." {
+		if _, ok := dns.IsDomainName(domain); !ok {
+			h.Logger.Warn("⚠️ 非法域名请求", map[string]interface{}{
+				"domain": domain,
+			})
+			h.sendErrorResponse(w, req, dns.RcodeFormatError)
+			return
+		}
 	}
 
 	// 解析客户端 IP 并确定缓存 scope
 	clientIP, scope := h.resolveClientAndScope(w)
 
-	// 本地域名篡改检查（最高优先级，仅内网客户端）：命中域名本地作答，不走缓存与上游。
-	// 公网客户端按正常流程解析，避免内网地址泄露到公网。
-	if !isPublicIP(clientIP) && h.overrideMatcher.Match(domain) {
-		if records := h.overrideMatcher.Lookup(domain, q.Qtype); len(records) > 0 {
-			overrideResp := buildOverrideResponse(req, q.Qtype, records)
-			if overrideResp == nil {
-				h.Logger.Warn("⚠️ 域名篡改记录全部无效", map[string]interface{}{
-					"domain": domain,
-					"qtype":  dns.TypeToString[q.Qtype],
+	// 入站防护：allow_acls / ANY 拦截 / 单 IP 速率限制（RRL）
+	if h.guard != nil {
+		switch h.guard.Check(clientIP, q.Qtype) {
+		case GuardRefuse:
+			h.sendErrorResponse(w, req, dns.RcodeRefused)
+			metrics.Default.IncQuery(protocolOf(w), "acl_refused", "REFUSED")
+			return
+		case GuardNotImp:
+			h.sendErrorResponse(w, req, dns.RcodeNotImplemented)
+			metrics.Default.IncQuery(protocolOf(w), "any_blocked", "NOTIMP")
+			return
+		case GuardSlipTC:
+			slip := &dns.Msg{}
+			slip.SetRcode(req, dns.RcodeSuccess)
+			slip.Truncated = true
+			_ = w.WriteMsg(slip)
+			metrics.Default.IncQuery(protocolOf(w), "ratelimit_slip", "NOERROR")
+			return
+		case GuardDrop:
+			metrics.Default.IncQuery(protocolOf(w), "ratelimit_drop", "DROP")
+			return
+		}
+	}
+
+	// 本地域名篡改检查（最高优先级，仅已成功解析的内网客户端，fail-closed）：
+	// 无效客户端 IP 或公网客户端一律走正常解析，避免内网地址泄露到公网。
+	if clientIP.IsValid() && !isPublicIP(clientIP) {
+		if records, matched := h.overrideMatcher.LookupWithMatch(domain, q.Qtype); matched {
+			if len(records) > 0 {
+				overrideResp := buildOverrideResponse(req, q.Qtype, records)
+				if overrideResp == nil {
+					h.Logger.Warn("⚠️ 域名篡改记录全部无效", map[string]interface{}{
+						"domain": domain,
+						"qtype":  dns.TypeToString[q.Qtype],
+					})
+					h.sendErrorResponse(w, req, dns.RcodeServerFailure)
+					h.recordQuery(w, querylog.Entry{
+						Domain: domain, QType: dns.TypeToString[q.Qtype],
+						Action: querylog.ActionError, Rcode: "SERVFAIL", Answers: "篡改记录全部无效",
+					})
+					return
+				}
+				h.writeResponse(w, req, overrideResp)
+				h.Logger.Info("🔀 [域名篡改命中] ", map[string]interface{}{
+					"rule":        "OVERRIDE_HIT",
+					"domain":      domain,
+					"qtype":       dns.TypeToString[q.Qtype],
+					"client_addr": remoteAddrStr(w),
+					"records":     len(overrideResp.Answer),
 				})
-				h.sendErrorResponse(w, req, dns.RcodeServerFailure)
 				h.recordQuery(w, querylog.Entry{
 					Domain: domain, QType: dns.TypeToString[q.Qtype],
-					Action: querylog.ActionError, Rcode: "SERVFAIL", Answers: "篡改记录全部无效",
+					Action: querylog.ActionOverride, Rcode: dns.RcodeToString[overrideResp.Rcode],
+					Answers: answersSummary(overrideResp),
 				})
 				return
 			}
-			h.writeResponse(w, req, overrideResp)
-			h.Logger.Info("🔀 [域名篡改命中] ", map[string]interface{}{
-				"rule":        "OVERRIDE_HIT",
+
+			// 已篡改域名但未配置该记录类型（如只配了A却查AAAA/HTTPS）：回NODATA，
+			// 避免上游真CNAME等数据外泄导致客户端绕过篡改
+			h.writeResponse(w, req, buildNODATAResponse(req))
+			h.Logger.Info("🔀 [域名篡改NODATA] ", map[string]interface{}{
+				"rule":        "OVERRIDE_NODATA",
 				"domain":      domain,
 				"qtype":       dns.TypeToString[q.Qtype],
-				"client_addr": w.RemoteAddr().String(),
-				"records":     len(overrideResp.Answer),
+				"client_addr": remoteAddrStr(w),
 			})
 			h.recordQuery(w, querylog.Entry{
 				Domain: domain, QType: dns.TypeToString[q.Qtype],
-				Action: querylog.ActionOverride, Rcode: dns.RcodeToString[overrideResp.Rcode],
-				Answers: answersSummary(overrideResp),
+				Action: querylog.ActionOverride, Rcode: dns.RcodeToString[dns.RcodeSuccess],
+				Answers: "NODATA（域名已篡改，无该类型记录）",
 			})
 			return
 		}
-
-		// 已篡改域名但未配置该记录类型（如只配了A却查AAAA/HTTPS）：回NODATA，
-		// 避免上游真CNAME等数据外泄导致客户端绕过篡改
-		h.writeResponse(w, req, buildNODATAResponse(req))
-		h.Logger.Info("🔀 [域名篡改NODATA] ", map[string]interface{}{
-			"rule":        "OVERRIDE_NODATA",
-			"domain":      domain,
-			"qtype":       dns.TypeToString[q.Qtype],
-			"client_addr": w.RemoteAddr().String(),
-		})
-		h.recordQuery(w, querylog.Entry{
-			Domain: domain, QType: dns.TypeToString[q.Qtype],
-			Action: querylog.ActionOverride, Rcode: dns.RcodeToString[dns.RcodeSuccess],
-			Answers: "NODATA（域名已篡改，无该类型记录）",
-		})
-		return
 	}
 
 	// 分流决策与缓存作用域统一解析：ECS 自动模式按客户端网段分区缓存，
@@ -1160,16 +1244,19 @@ func (h *RefactoredHandler) writeResponseTTL(w dns.ResponseWriter, req *dns.Msg,
 		}
 	}
 
-	// UDP截断：超过客户端通告payload size（无EDNS时为512）时设置TC=1，让客户端转TCP重试
-	if w.RemoteAddr().Network() == "udp" {
+	// UDP截断：超过客户端通告payload size（无EDNS时为512）且不超过反放大上限（默认1232）时置TC=1
+	if remoteNetwork(w) == "udp" {
 		size := 512
 		if opt != nil && opt.UDPSize() > 512 {
 			size = int(opt.UDPSize())
 		}
+		if maxUDP := h.guard.MaxUDPRespSize(); maxUDP > 0 && size > maxUDP {
+			size = maxUDP
+		}
 		resp.Truncate(size)
 	}
 
-	w.WriteMsg(resp)
+	_ = w.WriteMsg(resp)
 }
 
 // wireBufPool 复用直写响应的字节缓冲
@@ -1210,10 +1297,13 @@ func (h *RefactoredHandler) writeResponseWire(w dns.ResponseWriter, req *dns.Msg
 	}
 
 	// UDP 截断交由 miekg 的 Msg.Truncate 处理（按需删记录并置 TC），这里直接回退
-	if w.RemoteAddr().Network() == "udp" {
+	if remoteNetwork(w) == "udp" {
 		size := 512
 		if opt != nil && opt.UDPSize() > 512 {
 			size = int(opt.UDPSize())
+		}
+		if maxUDP := h.guard.MaxUDPRespSize(); maxUDP > 0 && size > maxUDP {
+			size = maxUDP
 		}
 		if need > size {
 			return false
@@ -1283,8 +1373,10 @@ func (h *RefactoredHandler) writeResponseWire(w dns.ResponseWriter, req *dns.Msg
 		binary.BigEndian.PutUint16(buf[10:12], binary.BigEndian.Uint16(buf[10:12])+1)
 	}
 
-	w.Write(buf)
-	wireBufPool.Put(buf[:0])
+	_, _ = w.Write(buf)
+	if cap(buf) <= 8192 {
+		wireBufPool.Put(buf[:0])
+	}
 	return true
 }
 
@@ -1343,7 +1435,14 @@ func (h *RefactoredHandler) Close() {
 	h.cancel()
 
 	h.stopSourceAutoUpdate()
-	h.ispDB = nil
+	h.sourceMu.Lock()
+	h.ispDB.Store(nil)
+	h.ispDBDir = ""
+	h.sourceMu.Unlock()
+
+	if h.taskScheduler != nil {
+		h.taskScheduler.Stop()
+	}
 
 	if h.cacheManager != nil {
 		h.cacheManager.Close()

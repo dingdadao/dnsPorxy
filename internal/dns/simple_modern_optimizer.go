@@ -255,8 +255,8 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 		}
 	}
 
-	// 多个上游服务器时使用并发查询
-	ctx, cancel := context.WithTimeout(context.Background(), qo.getTimeout())
+	// 多个上游服务器时使用并发查询（派生自调用方 ctx，确保总超时预算可取消在途查询）
+	ctx, cancel := context.WithTimeout(ctx, qo.getTimeout())
 	defer cancel()
 
 	// 创建结果通道
@@ -430,19 +430,33 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 		}
 	}()
 
-	// 等待第一个有效结果或超时
+	// 等待第一个有效结果、现代协议超时或调用方预算取消
 	var bestResult *QueryResult
+	waitTimer := time.NewTimer(qo.getModernTimeout())
+	defer waitTimer.Stop()
 	select {
 	case bestResult = <-quickReturnChan:
-		// 收到有效结果，立即使用
+		// 收到有效结果，立即取消其余分支并返回
+		cancel()
 		qo.logger.Debug("⚡ 快速返回最优结果", map[string]interface{}{
 			"server":  bestResult.Server,
 			"answers": len(bestResult.Response.Answer),
 			"time":    bestResult.ResponseTime.String(),
 		})
-		// 等待结果处理完成（应该很快）
+		// 等待结果处理完成（collector 收到快速结果后会立即 return）
 		<-resultProcessingDone
-	case <-time.After(qo.getModernTimeout()):
+	case <-ctx.Done():
+		cancel()
+		<-resultProcessingDone
+		qo.logger.Debug("⏰ 查询预算到期，使用已收集的结果")
+		if hasValidResponse && fastestValidResult != nil {
+			bestResult = fastestValidResult
+		} else if hasSuccess && successResult != nil {
+			bestResult = successResult
+		} else {
+			bestResult = fastestResult
+		}
+	case <-waitTimer.C:
 		// 超时后等待结果处理完成
 		<-resultProcessingDone
 		qo.logger.Debug("⏰ 等待超时，使用已收集的结果")

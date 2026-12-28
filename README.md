@@ -36,14 +36,14 @@ go run .
 | 项 | 默认值 |
 |---|---|
 | DNS 监听 | `:53`（同时开 UDP 与 TCP） |
-| Web 管理端 | `:5380` |
+| Web 管理端 | `127.0.0.1:8880`（HTTPS 默认 `127.0.0.1:8843`，可选 `web_auth_token` / `DNSPROXY_WEB_TOKEN` 鉴权） |
 | 上游 | 阿里 DoH、腾讯 DoH、腾讯 UDP |
 | 分流列表 | 「定向域名」30 分钟刷新、「中国域名」24 小时刷新 |
 | 缓存 | TTL 5 分钟 / 64MB 内存预算（≈17.8 万条，`max_items=0` 时不设条数上限） |
 
 > 默认端口 53 是特权端口，非 root 运行会绑定失败。本地开发可先用 `sudo`，或先起在非特权端口、再进 Web 端改 `listen_port`。
 
-启动后浏览器访问 `http://<主机>:5380` 进入管理端。
+启动后浏览器访问 `http://127.0.0.1:8880` 进入管理端（若改绑局域网/公网，建议同时配置 `web_auth_token` 或环境变量 `DNSPROXY_WEB_TOKEN`）。探针端点：`GET /healthz`、`GET /readyz`、`GET /metrics`。
 
 ### 1.2 生产部署（systemd + 一键脚本）
 
@@ -73,7 +73,7 @@ bash scripts/deploy.sh
 
 - 覆盖前打印待部署文件的 **sha256** 供手工核对；
 - 先把现有二进制备份为同目录 `dnsproxy.bak.<时间戳>`，出错可据此回滚；
-- `systemctl restart dnsproxy` 后等待端口就绪（启动要加载云 IP 段与分流列表，**约 5 秒**），再跑一轮自检（服务 is-active、UDP/TCP 53、Web 5380、`dig` 解析、管理端首页 200、`/api/logs` 200 等）。
+- `systemctl restart dnsproxy` 后等待端口就绪（启动要加载云 IP 段与分流列表，**约 5 秒**），再跑一轮自检（服务 is-active、UDP/TCP 53、`dig` NOERROR+有答案、`/healthz` 200、管理端首页 200 等；失败自动回滚并退出非 0）。
 
 `deploy.sh` 支持的环境变量（默认针对内置示例主机，换机器时改这些即可）：
 
@@ -92,7 +92,7 @@ scp build/dnsproxy-linux-amd64 root@<host>:/opt/dnsProxy/dnsproxy.new
 ssh root@<host> 'bash /opt/dnsProxy/deploy_remote.sh'
 ```
 
-> `deploy_remote.sh` 里的程序目录（`/opt/dnsProxy`）与端口断言（`53` / `5380`）是主机相关的，换机器或改端口时需同步修改。
+> `deploy_remote.sh` 会自动从 `data/config.db` 读取 `web_addr` 与 `listen_port`（缺省 `127.0.0.1:8880` / `53`）。
 >
 > **重启会有约 5 秒中断**（进程启动要先加载云 IP 段与分流列表，之后才绑定端口），请在低峰时段操作。
 
@@ -180,11 +180,9 @@ Web 端「解析日志」可按关键字、动作、类型、客户端、协议�
 ### ⚠️ 缺点与短板
 
 - **无 DNSSEC 校验**：当前仅把响应 AD 位清零，未做完整校验链，无法对“解析结果可信”做强承诺。
-- **无速率限制 / 抗滥用弱**：入站无 QPS 与连接数上限，公网暴露时抗 DDoS 能力不足。
-- **访问控制未落地**：`allow_acls` 配置项已定义但**尚未在解析路径生效**。
-- **无鉴权与多租户**：DoH 端点无 token/API key，管理端无登录；无 profile 概念。
+- **入站防护与可观测性已补齐**：`allow_acls` 访问控制、可选单 IP 速率限制（`rate_limit`，含 RRL slip）、UDP `max_udp_resp_size=1232` 反放大上限，以及 `GET /healthz` / `GET /readyz` / `GET /metrics`。
 - **单点部署**：单机单实例，无多节点 / 主备 / Anycast；单机故障即服务中断。
-- **性能缺少可证明性**：无压测基线，无 metrics / 健康探针；缓存容量固定 5000 条、无 packet cache。
+- **缓存与性能**：已启用 64MB 自适应预算与预打包 wire 缓存，但仍缺乏长期压测基线。
 - **存储定位**：解析日志用 SQLite 单写者，队列打满即丢弃（属“可丢弃”的可观测数据，不可当审计源）。
 - **数据覆盖待补**：运营商库中联通分组与部分中国移动 IPv6 段覆盖不全。
 

@@ -31,6 +31,9 @@ type DoHServer struct {
 
 // NewDoHServer 创建 DoH 服务器
 func NewDoHServer(addr, path, altSvc string, certStore *CertStore, handler *RefactoredHandler, logger *utils.EnhancedLogger) *DoHServer {
+	if path == "" {
+		path = "/dns-query"
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &DoHServer{
 		addr:      addr,
@@ -57,18 +60,33 @@ func (s *DoHServer) Start() error {
 	mux.Handle("GET "+s.path, handler)
 	mux.Handle("POST "+s.path, handler)
 
-	s.server = &http.Server{
-		Handler:      mux,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	useTLS := false
+	if s.certStore != nil {
+		conf := s.certStore.TLSConfig()
+		if conf == nil {
+			s.cancel()
+			s.mu.Unlock()
+			return fmt.Errorf("TLS 配置未就绪")
+		}
+		srv.TLSConfig = conf
+		useTLS = true
 	}
 
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
+		s.cancel()
 		s.mu.Unlock()
 		return fmt.Errorf("监听 DoH 端口失败: %w", err)
 	}
+	s.server = srv
 	s.ln = ln
 	s.running = true
 	s.mu.Unlock()
@@ -81,21 +99,21 @@ func (s *DoHServer) Start() error {
 
 	go func() {
 		var err error
-		if s.certStore != nil {
-			s.server.TLSConfig = s.certStore.TLSConfig()
-			err = s.server.ServeTLS(s.ln, "", "")
+		if useTLS {
+			err = srv.ServeTLS(ln, "", "")
 		} else {
-			err = s.server.Serve(s.ln)
+			err = srv.Serve(ln)
 		}
-		if err != nil && err != http.ErrServerClosed {
+		s.mu.Lock()
+		wasStopping := !s.running
+		s.running = false
+		s.mu.Unlock()
+		if err != nil && err != http.ErrServerClosed && !wasStopping {
 			s.logger.Error("❌ [DoH 服务器运行失败] ", map[string]interface{}{
 				"rule":  "DOH_SERVER_FAILED",
 				"error": err.Error(),
 			})
 		}
-		s.mu.Lock()
-		s.running = false
-		s.mu.Unlock()
 	}()
 
 	return nil
@@ -108,21 +126,24 @@ func (s *DoHServer) Stop() {
 		s.mu.Unlock()
 		return
 	}
+	s.running = false
+	srv := s.server
+	ln := s.ln
+	s.mu.Unlock()
+
 	s.logger.Info("🔄 [停止 DoH 服务器] ", map[string]interface{}{
 		"rule": "DOH_SERVER_STOP",
 	})
-	s.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if s.server != nil {
-		_ = s.server.Shutdown(ctx)
+	if srv != nil {
+		_ = srv.Shutdown(ctx)
 	}
-	if s.ln != nil {
-		_ = s.ln.Close()
+	if ln != nil {
+		_ = ln.Close()
 	}
 
-	time.Sleep(200 * time.Millisecond)
 	s.cancel()
 	s.logger.Info("✅ [DoH 服务器已停止] ", map[string]interface{}{
 		"rule": "DOH_SERVER_STOPPED",

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dnsPorxy/internal/safehttp"
 	"dnsPorxy/internal/utils"
 )
 
@@ -40,6 +41,13 @@ type ReplaceAPIClient struct {
 	refreshing atomic.Bool // 后台刷新单飞标志，避免并发重复取接口
 }
 
+// replaceAPIClientOpts 默认启用 SSRF 防护；仅供本包单元测试覆盖 AllowPrivateIPs 连接 httptest.NewServer
+var replaceAPIClientOpts = safehttp.Options{
+	Timeout:   replaceAPIFetchTimeout,
+	MaxBytes:  replaceAPIMaxBody,
+	AllowHTTP: true,
+}
+
 // NewReplaceAPIClient 创建接口客户端（count<=0 时按 1 处理）
 func NewReplaceAPIClient(url string, count int, ttl time.Duration, logger *utils.EnhancedLogger) *ReplaceAPIClient {
 	if count <= 0 {
@@ -50,7 +58,7 @@ func NewReplaceAPIClient(url string, count int, ttl time.Duration, logger *utils
 		count:  count,
 		ttl:    ttl,
 		logger: logger,
-		client: &http.Client{Timeout: replaceAPIFetchTimeout},
+		client: safehttp.NewClient(replaceAPIClientOpts),
 	}
 }
 
@@ -61,7 +69,7 @@ func (c *ReplaceAPIClient) IPs() ([]netip.Addr, error) {
 	c.mu.RUnlock()
 
 	if len(ips) > 0 {
-		if c.ttl <= 0 || time.Since(fetchedAt) >= c.ttl {
+		if c.ttl > 0 && time.Since(fetchedAt) >= c.ttl {
 			c.Prefetch() // 提前预取：旧值先用着，后台换新的
 		}
 		return ips, nil

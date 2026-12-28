@@ -52,6 +52,9 @@ func OpenStore(path string) (*Store, error) {
 
 // initSchema 初始化表结构
 func (s *Store) initSchema() error {
+	if _, err := s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`); err != nil {
+		return fmt.Errorf("初始化配置库参数失败: %w", err)
+	}
 	schema := `
 CREATE TABLE IF NOT EXISTS settings (
 	key   TEXT PRIMARY KEY,

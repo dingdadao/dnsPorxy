@@ -124,6 +124,56 @@ func (m *OverrideMatcher) Lookup(domain string, qtype uint16) []*config.Override
 	return nil
 }
 
+// LookupWithMatch 在单次读锁内同时判断域名是否命中篡改规则并返回对应类型记录，
+// 避免分开调用 Match 与 Lookup 时因热更新 Reload 引发 TOCTOU。
+func (m *OverrideMatcher) LookupWithMatch(domain string, qtype uint16) ([]*config.Override, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	d := strings.ToLower(strings.TrimSuffix(domain, "."))
+	if d == "" {
+		return nil, false
+	}
+
+	labels := strings.Split(d, ".")
+	matched := false
+	if _, ok := m.index[d]; ok {
+		matched = true
+	} else {
+		for i := 0; i < len(labels); i++ {
+			if _, ok := m.index["."+strings.Join(labels[i:], ".")]; ok {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		return nil, false
+	}
+
+	if recs := lookupPattern(m.index, d, qtype); len(recs) > 0 {
+		return recs, true
+	}
+	for i := 0; i < len(labels); i++ {
+		parent := "." + strings.Join(labels[i:], ".")
+		if recs := lookupPattern(m.index, parent, qtype); len(recs) > 0 {
+			return recs, true
+		}
+	}
+	if qtype == dns.TypeA || qtype == dns.TypeAAAA {
+		if recs := lookupPattern(m.index, d, dns.TypeCNAME); len(recs) > 0 {
+			return recs, true
+		}
+		for i := 0; i < len(labels); i++ {
+			parent := "." + strings.Join(labels[i:], ".")
+			if recs := lookupPattern(m.index, parent, dns.TypeCNAME); len(recs) > 0 {
+				return recs, true
+			}
+		}
+	}
+	return nil, true
+}
+
 // Match 判断域名是否命中任一篡改规则（不限记录类型）
 // 用于「已篡改域名一律本地作答」：未配置的记录类型回NODATA，不让上游数据外泄
 func (m *OverrideMatcher) Match(domain string) bool {

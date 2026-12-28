@@ -105,7 +105,6 @@ release: build-all
 	@echo "创建发布包..."
 	@mkdir -p release
 	@cp $(BUILD_DIR)/* release/
-	@cp -r $(CONFIG_DIR) release/
 	@cp -r $(DATA_DIR) release/
 	@cp README.md release/
 	@echo "发布包已创建: release/"

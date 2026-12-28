@@ -27,7 +27,7 @@ func TestRefreshDownloadsAndReloads(t *testing.T) {
 
 	dir := t.TempDir()
 	db := New()
-	r := &HTTPRepository{BaseURL: srv.URL, Dir: dir}
+	r := &HTTPRepository{BaseURL: srv.URL, Dir: dir, Client: srv.Client()}
 
 	n, err := r.Refresh(db)
 	if err != nil {
@@ -68,7 +68,7 @@ func TestRefreshAllFailKeepsOldDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := &HTTPRepository{BaseURL: srv.URL, Dir: dir}
+	r := &HTTPRepository{BaseURL: srv.URL, Dir: dir, Client: srv.Client()}
 	if _, err := r.Refresh(db); err == nil {
 		t.Error("全部失败应返回错误")
 	}

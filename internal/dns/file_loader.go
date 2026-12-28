@@ -1,20 +1,22 @@
 package dns
 
 import (
+	"context"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"dnsPorxy/internal/config"
+	"dnsPorxy/internal/safehttp"
 	"dnsPorxy/internal/utils"
 )
 
 // FileLoader 处理文件加载相关功能
 type FileLoader struct {
+	mu             sync.RWMutex
 	config         *config.Config
 	logger         *utils.EnhancedLogger
 	cloudDetector  *CloudDetector // 直接使用cloudDetector
@@ -29,6 +31,20 @@ func NewFileLoader(config *config.Config, logger *utils.EnhancedLogger, cloudDet
 		cloudDetector:  cloudDetector,
 		matcherHandler: matcherHandler,
 	}
+}
+
+// UpdateConfig 热更新配置引用（避免分流列表重排后按旧索引刷入错误规则）
+func (fl *FileLoader) UpdateConfig(cfg *config.Config) {
+	fl.mu.Lock()
+	fl.config = cfg
+	fl.mu.Unlock()
+}
+
+func (fl *FileLoader) getConfig() *config.Config {
+	fl.mu.RLock()
+	cfg := fl.config
+	fl.mu.RUnlock()
+	return cfg
 }
 
 // LoadAllData 加载所有数据
@@ -47,7 +63,8 @@ func (fl *FileLoader) LoadSelectiveData(loadCloudServices bool) error {
 
 // loadAllSplitLists 加载所有启用中的分流列表
 func (fl *FileLoader) loadAllSplitLists() {
-	for i, l := range fl.config.SplitLists {
+	cfg := fl.getConfig()
+	for i, l := range cfg.SplitLists {
 		if !l.Enabled {
 			fl.logger.Info("⏭️ 分流列表已禁用，跳过加载", map[string]interface{}{
 				"list": l.Name,
@@ -105,10 +122,12 @@ func (fl *FileLoader) loadCloudData(loadCloudServices bool) {
 
 // splitList 返回第 i 条分流列表配置（越界返回 nil）
 func (fl *FileLoader) splitList(i int) *config.SplitList {
-	if i < 0 || i >= len(fl.config.SplitLists) {
+	cfg := fl.getConfig()
+	if i < 0 || i >= len(cfg.SplitLists) {
 		return nil
 	}
-	return &fl.config.SplitLists[i]
+	copied := cfg.SplitLists[i]
+	return &copied
 }
 
 // shouldLoadCloudFiles 检查是否应该加载云服务文件
@@ -137,56 +156,16 @@ func (fl *FileLoader) shouldLoadCloudFiles() bool {
 	return false
 }
 
-// downloadFile 下载文件
+// downloadFile 下载文件（SSRF 防护 + 大小上限 + 内容校验 + 原子落盘）
 func (fl *FileLoader) downloadFile(url, targetFile string) error {
-	// 创建目录
-	dir := filepath.Dir(targetFile)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
-	// 创建临时文件
-	tempFile := targetFile + ".tmp"
-
-	// 创建HTTP客户端
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-	}
-
-	// 发起GET请求
-	resp, err := client.Get(url)
-	if err != nil {
-		return fmt.Errorf("下载请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// 检查响应状态
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载失败，状态码: %d", resp.StatusCode)
-	}
-
-	// 创建临时文件
-	out, err := os.Create(tempFile)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	// 将响应内容写入文件
-	_, err = io.Copy(out, resp.Body)
-	if err != nil {
-		return err
-	}
-
-	// 检查下载的文件是否有效
-	if !fl.isFileValid(tempFile) {
-		// 删除无效的临时文件
-		os.Remove(tempFile)
-		return fmt.Errorf("下载的文件内容无效")
-	}
-
-	// 替换原文件
-	return os.Rename(tempFile, targetFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return safehttp.DownloadToFile(ctx, url, targetFile, safehttp.Options{
+		Timeout:   30 * time.Second,
+		MaxBytes:  safehttp.DefaultMaxFileBytes,
+		AllowHTTP: true,
+		Validator: safehttp.ValidateTextNotHTML,
+	})
 }
 
 // LoadSplitList 加载第 i 条分流列表（文件不存在时按 URL 下载）

@@ -4,6 +4,8 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"dnsPorxy/internal/config"
@@ -49,11 +51,16 @@ type ClientDecision struct {
 	CloudReplace config.CloudReplacePolicy // 本线路的云替换目标（可覆写全局）
 }
 
-// ClientGroupMatcher 客户端分组匹配器
-type ClientGroupMatcher struct {
+type clientGroupSnapshot struct {
 	ispGroups map[config.ISPKey]config.ISPGroup
 	custom    []config.CustomGroup // 已按 Priority 降序
 	isp       ISPLookup            // 可空；为空时运营商分组一律不命中（等价"未启用识别"）
+}
+
+// ClientGroupMatcher 客户端分组匹配器（读路径无锁读取不可变快照，热更新原子替换）
+type ClientGroupMatcher struct {
+	mu   sync.Mutex
+	snap atomic.Pointer[clientGroupSnapshot]
 }
 
 // NewClientGroupMatcher 创建客户端分组匹配器（未注入运营商识别器）
@@ -71,7 +78,17 @@ func NewClientGroupMatcherWithISPLookup(ispGroups []config.ISPGroup, customGroup
 }
 
 // SetISPLookup 覆盖或清除运营商识别器
-func (m *ClientGroupMatcher) SetISPLookup(sp ISPLookup) { m.isp = sp }
+func (m *ClientGroupMatcher) SetISPLookup(sp ISPLookup) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur := m.snap.Load()
+	next := &clientGroupSnapshot{isp: sp}
+	if cur != nil {
+		next.ispGroups = cur.ispGroups
+		next.custom = cur.custom
+	}
+	m.snap.Store(next)
+}
 
 // UpdateGroups 更新分组（热更新入口）
 func (m *ClientGroupMatcher) UpdateGroups(ispGroups []config.ISPGroup, customGroups []config.CustomGroup) {
@@ -84,8 +101,18 @@ func (m *ClientGroupMatcher) UpdateGroups(ispGroups []config.ISPGroup, customGro
 	// 自定义组按 Priority 降序、同值保持原顺序（稳定排序）
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Priority > out[j].Priority })
 
-	m.ispGroups = byISP
-	m.custom = out
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur := m.snap.Load()
+	var isp ISPLookup
+	if cur != nil {
+		isp = cur.isp
+	}
+	m.snap.Store(&clientGroupSnapshot{
+		ispGroups: byISP,
+		custom:    out,
+		isp:       isp,
+	})
 }
 
 // Match 按客户端 IP 匹配分组：先自定义组（Priority 大者先），再按运营商收敛到固定组。
@@ -94,9 +121,13 @@ func (m *ClientGroupMatcher) Match(clientIP netip.Addr) ClientDecision {
 	if !clientIP.IsValid() {
 		return ClientDecision{}
 	}
+	snap := m.snap.Load()
+	if snap == nil {
+		return ClientDecision{}
+	}
 
 	// 1. 自定义组优先，保证"机房出口/专线"这类精确需求不被运营商组抢走
-	for _, g := range m.custom {
+	for _, g := range snap.custom {
 		if !g.Enabled {
 			continue
 		}
@@ -117,14 +148,14 @@ func (m *ClientGroupMatcher) Match(clientIP netip.Addr) ClientDecision {
 	}
 
 	// 2. 运营商固定组
-	if m.isp == nil {
+	if snap.isp == nil {
 		return ClientDecision{}
 	}
 	key := config.ISPGroupOther // 判不出 → 其他
-	if isp, ok := m.isp.Lookup(clientIP); ok {
+	if isp, ok := snap.isp.Lookup(clientIP); ok {
 		key = GroupForISP(isp, true)
 	}
-	g, exists := m.ispGroups[key]
+	g, exists := snap.ispGroups[key]
 	if !exists || !g.Enabled {
 		return ClientDecision{}
 	}
@@ -147,8 +178,12 @@ func (m *ClientGroupMatcher) DecisionForScope(scope string) ClientDecision {
 	if scope == "" || scope == "-" {
 		return ClientDecision{}
 	}
+	snap := m.snap.Load()
+	if snap == nil {
+		return ClientDecision{}
+	}
 	if name, ok := strings.CutPrefix(scope, "c:"); ok {
-		for _, g := range m.custom {
+		for _, g := range snap.custom {
 			if g.Name == name && g.Enabled {
 				return ClientDecision{
 					Matched:      true,
@@ -167,7 +202,7 @@ func (m *ClientGroupMatcher) DecisionForScope(scope string) ClientDecision {
 		return ClientDecision{}
 	}
 	key := config.ISPKey(scope)
-	g, exists := m.ispGroups[key]
+	g, exists := snap.ispGroups[key]
 	if !exists || !g.Enabled {
 		return ClientDecision{}
 	}

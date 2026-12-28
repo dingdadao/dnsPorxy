@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 var (
@@ -22,21 +23,23 @@ var (
 		{"ChinaMedia", "https://raw.githubusercontent.com/Thoseyearsbrian/Aegis/refs/heads/main/rules/ChinaMedia.list"},
 	}
 
-	outputDir = "shell/rules"
+	outputDir = "scripts/shell/rules"
 )
 
 func main() {
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		fmt.Printf("创建输出目录失败: %v\n", err)
-		return
+		os.Exit(1)
 	}
 
+	failed := 0
 	for _, rf := range ruleFiles {
 		fmt.Printf("处理: %s ...\n", rf.Name)
 
 		content, err := download(rf.URL)
 		if err != nil {
 			fmt.Printf("  下载失败: %v\n", err)
+			failed++
 			continue
 		}
 
@@ -45,17 +48,23 @@ func main() {
 		outputPath := filepath.Join(outputDir, rf.Name+".yaml")
 		if err := os.WriteFile(outputPath, []byte(yamlContent), 0644); err != nil {
 			fmt.Printf("  保存失败: %v\n", err)
+			failed++
 			continue
 		}
 
 		fmt.Printf("  已保存: %s (已彻底清理尾部非标准注释)\n", outputPath)
 	}
 
+	if failed > 0 {
+		fmt.Printf("\n有 %d 个规则文件处理失败\n", failed)
+		os.Exit(1)
+	}
 	fmt.Println("\n转换完成！现在所有 IP-CIDR 规则都是纯净格式，不会再报 payloadRule error")
 }
 
 func download(url string) (string, error) {
-	resp, err := http.Get(url)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Get(url)
 	if err != nil {
 		return "", err
 	}
@@ -63,7 +72,7 @@ func download(url string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return "", err
 	}

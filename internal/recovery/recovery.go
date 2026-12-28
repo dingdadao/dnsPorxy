@@ -47,6 +47,7 @@ type RecoveryManager struct {
 	restartInterval time.Duration
 	startTime       time.Time
 	startWebAddr    string // 进程启动时绑定的 Web 监听地址（用于判断是否需进程级重启）
+	shutdownOnce    sync.Once
 }
 
 // NewRecoveryManager 创建新的panic恢复管理器
@@ -274,11 +275,23 @@ func (rm *RecoveryManager) reloadConfig() {
 		return
 	}
 
+	if err := config.ValidateConfig(cfg); err != nil {
+		rm.logger.Error("❌ [配置重载校验失败] ", map[string]interface{}{
+			"rule":  "CONFIG_RELOAD_INVALID",
+			"error": err.Error(),
+		})
+		return
+	}
+
 	handler := rm.GetDNSHandler()
 	if handler == nil {
 		rm.logger.Warn("⚠️ [配置重载跳过] DNS处理器不存在")
 		return
 	}
+
+	rm.mu.Lock()
+	rm.config = cfg
+	rm.mu.Unlock()
 
 	needsRestart := handler.ApplyConfig(cfg)
 	rm.logger.Info("🔄 [配置已重载] ", map[string]interface{}{
@@ -325,6 +338,39 @@ func (rm *RecoveryManager) startDNSService() error {
 
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+
+	started := false
+	defer func() {
+		if started {
+			return
+		}
+		if rm.doh3Server != nil {
+			rm.doh3Server.Stop()
+			rm.doh3Server = nil
+		}
+		if rm.dohServer != nil {
+			rm.dohServer.Stop()
+			rm.dohServer = nil
+		}
+		if rm.dotServer != nil {
+			rm.dotServer.Stop()
+			rm.dotServer = nil
+		}
+		if rm.udpServer != nil {
+			rm.udpServer.Stop()
+			rm.udpServer = nil
+		}
+		if rm.tcpServer != nil {
+			rm.tcpServer.Stop()
+			rm.tcpServer = nil
+		}
+		if rm.dnsHandler != nil {
+			rm.dnsHandler.Close()
+			rm.dnsHandler = nil
+		}
+		rm.certStore = nil
+		rm.running = false
+	}()
 
 	rm.logger.Info("🚀 [启动DNS服务] ", map[string]interface{}{
 		"rule": "DNS_SERVICE_START",
@@ -435,6 +481,7 @@ func (rm *RecoveryManager) startDNSService() error {
 		}
 	}
 
+	started = true
 	rm.running = true
 	rm.logger.Info("✅ [DNS服务启动成功] ", map[string]interface{}{
 		"rule": "DNS_SERVICE_STARTED",
@@ -563,6 +610,7 @@ func (rm *RecoveryManager) startDoH3Server(handler *dns.RefactoredHandler) error
 		return fmt.Errorf("证书存储未就绪")
 	}
 	server := dns.NewDoH3Server(rm.config.DoH3Addr, rm.config.DoHPath, rm.certStore, handler, rm.logger)
+	server.SetQUICOptions(rm.config.DoH3QUICMaxIdle, rm.config.DoH3QUICKeepAlive, rm.config.DoH3Allow0RTT)
 	if err := server.Start(); err != nil {
 		return err
 	}
@@ -669,7 +717,10 @@ func (rm *RecoveryManager) stopDNSService() {
 
 // handlePanic 处理panic
 func (rm *RecoveryManager) handlePanic(r interface{}) {
+	rm.mu.Lock()
 	rm.panicCount++
+	panicCount := rm.panicCount
+	rm.mu.Unlock()
 
 	// 获取调用栈
 	stack := debug.Stack()
@@ -677,7 +728,7 @@ func (rm *RecoveryManager) handlePanic(r interface{}) {
 	rm.logger.Error("💥 [检测到Panic] ", map[string]interface{}{
 		"rule":        "PANIC_DETECTED",
 		"panic_msg":   fmt.Sprintf("%v", r),
-		"panic_count": rm.panicCount,
+		"panic_count": panicCount,
 		"stack_trace": string(stack),
 	})
 
@@ -702,22 +753,28 @@ func (rm *RecoveryManager) handlePanic(r interface{}) {
 
 // handleRestart 处理重启（manual=true 为管理端主动触发，跳过恢复用的退避等待以缩短中断）
 func (rm *RecoveryManager) handleRestart(manual bool) {
+	rm.mu.Lock()
 	rm.restartCount++
 	rm.lastRestart = time.Now()
+	restartCount := rm.restartCount
+	panicCount := rm.panicCount
+	wait := rm.restartInterval
+	maxRestarts := rm.maxRestarts
+	rm.mu.Unlock()
 
 	rm.logger.Warn("🔄 [开始服务重启] ", map[string]interface{}{
 		"rule":          "SERVICE_RESTART",
 		"manual":        manual,
-		"restart_count": rm.restartCount,
-		"panic_count":   rm.panicCount,
+		"restart_count": restartCount,
+		"panic_count":   panicCount,
 	})
 
 	// 检查重启次数限制
-	if rm.restartCount > rm.maxRestarts {
+	if restartCount > maxRestarts {
 		rm.logger.Error("❌ [重启次数超限，服务退出] ", map[string]interface{}{
 			"rule":          "RESTART_LIMIT_EXCEEDED",
-			"restart_count": rm.restartCount,
-			"max_restarts":  rm.maxRestarts,
+			"restart_count": restartCount,
+			"max_restarts":  maxRestarts,
 		})
 		rm.cancel()
 		return
@@ -730,7 +787,6 @@ func (rm *RecoveryManager) handleRestart(manual bool) {
 	time.Sleep(500 * time.Millisecond)
 
 	// 等待一段时间后重启
-	wait := rm.restartInterval
 	if manual {
 		wait = 0 // 手动重启不做退避等待，仅保留上方端口释放的缓冲
 	}
@@ -747,12 +803,15 @@ func (rm *RecoveryManager) handleRestart(manual bool) {
 		})
 
 		// 增加重启间隔并再次尝试
+		rm.mu.Lock()
 		rm.restartInterval = time.Duration(float64(rm.restartInterval) * 1.5)
 		if rm.restartInterval > 60*time.Second {
 			rm.restartInterval = 60 * time.Second
 		}
+		backoff := rm.restartInterval
+		rm.mu.Unlock()
 
-		time.Sleep(rm.restartInterval)
+		time.Sleep(backoff)
 		select {
 		case rm.restartChan <- manual:
 		default:
@@ -762,11 +821,13 @@ func (rm *RecoveryManager) handleRestart(manual bool) {
 
 	rm.logger.Info("✅ [服务重启成功] ", map[string]interface{}{
 		"rule":          "SERVICE_RESTARTED",
-		"restart_count": rm.restartCount,
+		"restart_count": restartCount,
 	})
 
 	// 重置重启间隔
+	rm.mu.Lock()
 	rm.restartInterval = 5 * time.Second
+	rm.mu.Unlock()
 }
 
 // healthCheck 健康检查
@@ -885,65 +946,76 @@ func (rm *RecoveryManager) handleSignal(sig os.Signal) {
 	}
 }
 
-// gracefulShutdown 优雅退出
+// gracefulShutdown 优雅退出（幂等，防止重复信号并发关闭资源）
 func (rm *RecoveryManager) gracefulShutdown() {
-	rm.logger.Info("🔄 [开始优雅退出] ", map[string]interface{}{
-		"rule": "GRACEFUL_SHUTDOWN_START",
-	})
+	rm.shutdownOnce.Do(func() {
+		rm.logger.Info("🔄 [开始优雅退出] ", map[string]interface{}{
+			"rule": "GRACEFUL_SHUTDOWN_START",
+		})
 
-	// 设置优雅关闭超时
-	shutdownTimeout := 10 * time.Second
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer shutdownCancel()
+		// 设置优雅关闭超时
+		shutdownTimeout := 10 * time.Second
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer shutdownCancel()
 
-	// 在单独的goroutine中停止服务
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		// 停止服务
-		rm.stopDNSService()
-		// 关闭Web管理端
-		if rm.webServer != nil {
-			webCtx, webCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer webCancel()
-			if err := rm.webServer.Shutdown(webCtx); err != nil {
-				rm.logger.Warn("⚠️ [Web管理端关闭警告] ", map[string]interface{}{
-					"error": err.Error(),
-				})
+		// 在单独的goroutine中停止服务
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			// 停止服务
+			rm.stopDNSService()
+			// 关闭Web管理端
+			rm.mu.RLock()
+			ws := rm.webServer
+			rm.mu.RUnlock()
+			if ws != nil {
+				webCtx, webCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer webCancel()
+				if err := ws.Shutdown(webCtx); err != nil {
+					rm.logger.Warn("⚠️ [Web管理端关闭警告] ", map[string]interface{}{
+						"error": err.Error(),
+					})
+				}
 			}
-		}
-		// 额外等待一段时间确保端口完全释放
-		time.Sleep(500 * time.Millisecond)
-		// 关闭解析日志库（落库剩余日志）
-		if rm.queryLog != nil {
-			if err := rm.queryLog.Close(); err != nil {
-				rm.logger.Warn("⚠️ [解析日志库关闭警告] ", map[string]interface{}{
-					"error": err.Error(),
-				})
-			}
+			// 额外等待一段时间确保端口完全释放
+			time.Sleep(500 * time.Millisecond)
+			// 关闭解析日志库（落库剩余日志）
+			rm.mu.Lock()
+			qlog := rm.queryLog
 			rm.queryLog = nil
-		}
-		// 取消上下文
-		rm.cancel()
-	}()
+			rm.mu.Unlock()
+			if qlog != nil {
+				if err := qlog.Close(); err != nil {
+					rm.logger.Warn("⚠️ [解析日志库关闭警告] ", map[string]interface{}{
+						"error": err.Error(),
+					})
+				}
+			}
+			// 取消上下文
+			rm.cancel()
+		}()
 
-	// 等待服务停止或超时
-	select {
-	case <-done:
-		rm.logger.Info("✅ [优雅退出完成] ", map[string]interface{}{
-			"rule":          "GRACEFUL_SHUTDOWN_COMPLETE",
-			"uptime":        time.Since(rm.startTime).String(),
-			"restart_count": rm.restartCount,
-			"panic_count":   rm.panicCount,
-		})
-	case <-shutdownCtx.Done():
-		rm.logger.Warn("⚠️ [优雅退出超时，强制退出] ", map[string]interface{}{
-			"rule":    "GRACEFUL_SHUTDOWN_TIMEOUT",
-			"timeout": shutdownTimeout.String(),
-		})
-		// 强制退出
-		os.Exit(1)
-	}
+		// 等待服务停止或超时
+		select {
+		case <-done:
+			rm.mu.RLock()
+			rc, pc := rm.restartCount, rm.panicCount
+			rm.mu.RUnlock()
+			rm.logger.Info("✅ [优雅退出完成] ", map[string]interface{}{
+				"rule":          "GRACEFUL_SHUTDOWN_COMPLETE",
+				"uptime":        time.Since(rm.startTime).String(),
+				"restart_count": rc,
+				"panic_count":   pc,
+			})
+		case <-shutdownCtx.Done():
+			rm.logger.Warn("⚠️ [优雅退出超时，强制退出] ", map[string]interface{}{
+				"rule":    "GRACEFUL_SHUTDOWN_TIMEOUT",
+				"timeout": shutdownTimeout.String(),
+			})
+			// 强制退出
+			os.Exit(1)
+		}
+	})
 }
 
 // GetStats 获取统计信息

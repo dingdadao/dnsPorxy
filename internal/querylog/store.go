@@ -241,8 +241,8 @@ func Open(path string, logger *utils.EnhancedLogger, opt Options) (*Store, error
 
 // initSchema 初始化表结构与索引，并开启 WAL
 func (s *Store) initSchema() error {
-	// WAL 降低写入对读取的阻塞；NORMAL 在 WAL 下已足够安全且写入更快
-	pragmas := `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`
+	// WAL 降低写入对读取的阻塞；busy_timeout 避免外部并发读取瞬时触发 SQLITE_BUSY
+	pragmas := `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;`
 	if _, err := s.db.Exec(pragmas); err != nil {
 		return fmt.Errorf("初始化解析日志库参数失败: %w", err)
 	}
@@ -271,6 +271,7 @@ CREATE TABLE IF NOT EXISTS query_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_query_logs_ts ON query_logs(ts);
 CREATE INDEX IF NOT EXISTS idx_query_logs_domain ON query_logs(domain);
+CREATE INDEX IF NOT EXISTS idx_query_logs_client ON query_logs(client);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("初始化解析日志表结构失败: %w", err)
@@ -456,10 +457,11 @@ func buildWhere(f Filter) (string, []interface{}) {
 // IPv6 CIDR 退化为前缀 LIKE。返回值 ok=false 表示输入非法。
 func clientCond(c string) (string, []interface{}, bool) {
 	if !strings.Contains(c, "/") {
-		if _, err := netip.ParseAddr(c); err != nil {
+		addr, err := netip.ParseAddr(c)
+		if err != nil {
 			return "", nil, false
 		}
-		return `client = ?`, []interface{}{c}, true
+		return `client = ?`, []interface{}{addr.Unmap().String()}, true
 	}
 	pfx, err := netip.ParsePrefix(c)
 	if err != nil {
@@ -469,7 +471,8 @@ func clientCond(c string) (string, []interface{}, bool) {
 	if pfx.Addr().Is4() {
 		lo := ipv4ToUint32(pfx.Addr())
 		hi := lo | (^uint32(0) >> uint(pfx.Bits()))
-		return `client_ip_num BETWEEN ? AND ?`, []interface{}{int64(lo), int64(hi)}, true
+		// 排除 client_ip_num=0 的 IPv6/空/无效行，防止 0.0.0.0/* 误匹配 IPv6
+		return `(client <> '' AND instr(client, ':') = 0 AND client_ip_num BETWEEN ? AND ?)`, []interface{}{int64(lo), int64(hi)}, true
 	}
 	if like := ipv6PrefixLike(pfx); like != "" {
 		return `client LIKE ?`, []interface{}{like + "%"}, true
@@ -483,17 +486,24 @@ func ipv4ToUint32(ip netip.Addr) uint32 {
 	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
 }
 
-// ipv6PrefixLike 生成 IPv6 CIDR 的字符串前缀（按完整 16 位片段向下取整），用于退化的前缀 LIKE 匹配
+// ipv6PrefixLike 生成 IPv6 CIDR 的字符串前缀（先展开再按 16 位片段截断，避免压缩地址出现 ":::"）
 func ipv6PrefixLike(p netip.Prefix) string {
 	hextets := p.Bits() / 16
 	if hextets <= 0 {
 		return ""
 	}
-	parts := strings.Split(p.Addr().String(), ":")
+	parts := strings.Split(p.Addr().StringExpanded(), ":")
 	if hextets > len(parts) {
 		hextets = len(parts)
 	}
-	return strings.Join(parts[:hextets], ":") + ":"
+	trimmed := make([]string, hextets)
+	for i := 0; i < hextets; i++ {
+		trimmed[i] = strings.TrimLeft(parts[i], "0")
+		if trimmed[i] == "" {
+			trimmed[i] = "0"
+		}
+	}
+	return strings.Join(trimmed, ":") + ":"
 }
 
 // Summary 聚合统计（topN 为 Top 域名条数，<=0 用默认值，超过上限按上限截断；
@@ -671,13 +681,35 @@ func (s *Store) topDomains(where string, args []interface{}, topN int, thr int64
 	if topN > maxTopDomains {
 		topN = maxTopDomains
 	}
-	qargs := append(append([]interface{}{thr}, args...), topN)
+	subWhere := where
+	subArgs := args
+	var qargs []interface{}
+	qargs = append(qargs, thr)
+	qargs = append(qargs, subArgs...)
+	qargs = append(qargs, subArgs...)
+	qargs = append(qargs, args...)
+	qargs = append(qargs, topN)
+
+	subCond := func(alias, extra string) string {
+		if subWhere == "" {
+			if extra == "" {
+				return " WHERE " + alias + ".domain = q.domain"
+			}
+			return " WHERE " + alias + ".domain = q.domain AND " + extra
+		}
+		// subWhere 形如 " WHERE ..."
+		base := subWhere + " AND " + alias + ".domain = q.domain"
+		if extra != "" {
+			base += " AND " + extra
+		}
+		return base
+	}
 
 	rows, err := s.db.Query(`SELECT q.domain, COUNT(*),
 		COALESCE(AVG(CASE WHEN q.elapsed_ms < `+sqlBudgetExprQ+` THEN q.elapsed_ms END),0),
-		(SELECT action FROM query_logs x WHERE x.domain = q.domain
+		(SELECT action FROM query_logs x`+subCond("x", "")+`
 			GROUP BY action ORDER BY COUNT(*) DESC, action ASC LIMIT 1),
-		(SELECT list_name FROM query_logs y WHERE y.domain = q.domain AND list_name <> ''
+		(SELECT list_name FROM query_logs y`+subCond("y", "list_name <> ''")+`
 			GROUP BY list_name ORDER BY COUNT(*) DESC, list_name ASC LIMIT 1)
 		FROM query_logs q`+where+` GROUP BY q.domain ORDER BY COUNT(*) DESC, q.domain ASC LIMIT ?`, qargs...)
 	if err != nil {
@@ -795,11 +827,14 @@ func (s *Store) writeLoop() {
 			return
 		}
 		if err := s.insertBatch(batch); err != nil {
-			s.logger.Error("❌ [解析日志写入失败] ", map[string]interface{}{
-				"rule":  "QUERY_LOG_INSERT_FAILED",
-				"count": len(batch),
-				"error": err.Error(),
-			})
+			s.dropped.Add(int64(len(batch)))
+			if s.logger != nil {
+				s.logger.Error("❌ [解析日志写入失败] ", map[string]interface{}{
+					"rule":  "QUERY_LOG_INSERT_FAILED",
+					"count": len(batch),
+					"error": err.Error(),
+				})
+			}
 		} else {
 			s.written.Add(int64(len(batch)))
 		}

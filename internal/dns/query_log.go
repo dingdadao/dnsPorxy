@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"dnsPorxy/internal/metrics"
 	"dnsPorxy/internal/querylog"
 
 	"github.com/miekg/dns"
@@ -18,6 +19,14 @@ const maxLoggedTextLen = 400
 
 // recordQuery 记录一条解析日志并补齐来源维度（未启用或未初始化时直接跳过）
 func (h *RefactoredHandler) recordQuery(w dns.ResponseWriter, e querylog.Entry) {
+	proto := protocolOf(w)
+	metrics.Default.IncQuery(proto, e.Action, e.Rcode)
+	switch e.Action {
+	case querylog.ActionCache:
+		metrics.Default.IncCacheHit("msg")
+	case querylog.ActionUpstream, querylog.ActionSplit:
+		metrics.Default.IncCacheMiss()
+	}
 	if h.queryLog == nil || !h.queryLog.Enabled() {
 		return
 	}
@@ -25,7 +34,7 @@ func (h *RefactoredHandler) recordQuery(w dns.ResponseWriter, e querylog.Entry) 
 		e.Time = time.Now().Unix()
 	}
 	e.Client, e.SourceKind, e.Via, e.ClientISP = h.logSource(w)
-	e.Protocol = protocolOf(w)
+	e.Protocol = proto
 	h.queryLog.Append(e)
 }
 
@@ -139,12 +148,13 @@ func rrSummary(rr dns.RR) string {
 	}
 }
 
-// truncateText 超长文本截断
+// truncateText 超长文本截断（按 UTF-8 rune 边界截断，避免破坏多字节字符）
 func truncateText(s string) string {
-	if len(s) <= maxLoggedTextLen {
+	runes := []rune(s)
+	if len(runes) <= maxLoggedTextLen {
 		return s
 	}
-	return s[:maxLoggedTextLen] + "…"
+	return string(runes[:maxLoggedTextLen]) + "…"
 }
 
 // ecsSummary 描述本次发往上游的 ECS 处理结果（未命中分流列表时不干预上游请求）

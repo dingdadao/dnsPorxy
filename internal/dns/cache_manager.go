@@ -32,6 +32,7 @@ type CacheManager struct {
 	locksMu     sync.RWMutex
 
 	// 刷新回调
+	refreshMu       sync.RWMutex
 	refreshCallback RefreshCallback
 
 	// 单飞行组，用于避免对同一域名的重复查询
@@ -52,6 +53,7 @@ type AsyncWorkerPool struct {
 	stopCh  chan struct{}
 	stopped bool
 	mu      sync.Mutex
+	wg      sync.WaitGroup
 }
 
 // NewCacheManager 创建缓存管理器
@@ -269,7 +271,12 @@ func (cm *CacheManager) GetWithFlightScoped(scope, domain string, qtype uint16) 
 		})
 	}
 
-	return result.Resp, result.Hit, result.IsCloud, result.CloudType
+	// 每个调用方返回独立副本，避免多个并发等待者在 writeCachedResponse 中原地修改同一 *dns.Msg。
+	var respCopy *dns.Msg
+	if result.Resp != nil {
+		respCopy = result.Resp.Copy()
+	}
+	return respCopy, result.Hit, result.IsCloud, result.CloudType
 }
 
 // SetCloudResponse 设置云域名的替换响应缓存（默认 scope "-"）
@@ -845,6 +852,7 @@ func (cm *CacheManager) startAsyncWorkers() {
 	}
 
 	for i := 0; i < workers; i++ {
+		cm.workerPool.wg.Add(1)
 		go cm.asyncWorker(i)
 	}
 
@@ -855,6 +863,7 @@ func (cm *CacheManager) startAsyncWorkers() {
 
 // asyncWorker 异步工作器（带panic恢复）
 func (cm *CacheManager) asyncWorker(workerID int) {
+	defer cm.workerPool.wg.Done()
 	// panic恢复机制
 	defer func() {
 		if r := recover(); r != nil {
@@ -864,9 +873,17 @@ func (cm *CacheManager) asyncWorker(workerID int) {
 				"panic_msg":   fmt.Sprintf("%v", r),
 				"stack_trace": string(debug.Stack()),
 			})
-			// 重新启动工作器
-			time.Sleep(1 * time.Second) // 短暂等待后再重启
-			go cm.asyncWorker(workerID)
+			// 重新启动工作器（仅在未停止时）
+			cm.workerPool.mu.Lock()
+			stopped := cm.workerPool.stopped
+			if !stopped {
+				cm.workerPool.wg.Add(1)
+			}
+			cm.workerPool.mu.Unlock()
+			if !stopped {
+				time.Sleep(1 * time.Second) // 短暂等待后再重启
+				go cm.asyncWorker(workerID)
+			}
 		}
 	}()
 
@@ -976,8 +993,11 @@ func (cm *CacheManager) processAsyncTask(task *AsyncRefreshTask, workerID int) {
 
 	// 这里需要从handler获取刷新函数
 	// 由于循环依赖，我们通过回调方式处理
-	if cm.refreshCallback != nil {
-		if err := cm.refreshCallback(task.Domain, task.QType); err != nil {
+	cm.refreshMu.RLock()
+	cb := cm.refreshCallback
+	cm.refreshMu.RUnlock()
+	if cb != nil {
+		if err := cb(task.Domain, task.QType); err != nil {
 			timer.EndWithError(err)
 			cm.logger.Error("🔄 异步刷新失败", map[string]interface{}{
 				"domain":    task.Domain,
@@ -1015,7 +1035,9 @@ type RefreshCallback func(domain string, qtype uint16) error
 
 // SetRefreshCallback 设置刷新回调
 func (cm *CacheManager) SetRefreshCallback(callback RefreshCallback) {
+	cm.refreshMu.Lock()
 	cm.refreshCallback = callback
+	cm.refreshMu.Unlock()
 }
 
 // Clear 清空缓存
@@ -1027,9 +1049,14 @@ func (cm *CacheManager) Clear() {
 	cm.asyncSet = make(map[string]struct{})
 	cm.asyncMu.Unlock()
 
-	// 清空队列
-	for len(cm.asyncChan) > 0 {
-		<-cm.asyncChan
+	// 清空队列（非阻塞排空，避免与 worker 并发接收时在 len/<- 之间死锁）
+drainLoop:
+	for {
+		select {
+		case <-cm.asyncChan:
+		default:
+			break drainLoop
+		}
 	}
 
 	cm.logger.Info("🗑️ 缓存已清空")
@@ -1069,8 +1096,10 @@ func (cm *CacheManager) Close() {
 		cm.workerPool.stopped = true
 	}
 	cm.workerPool.mu.Unlock()
+	cm.workerPool.wg.Wait()
 
 	cm.Clear()
+	cm.cache.Close()
 	// 注意：不能关闭 asyncChan。worker 统一由 stopCh 退出，一旦关闭该 channel，
 	// 晚一步进入 select 的 worker 会立刻读到 nil 任务并在 processAsyncTask 空指针崩溃；
 	// 提交端也会因 "send on closed channel" panic。

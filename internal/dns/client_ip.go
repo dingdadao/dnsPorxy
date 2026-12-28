@@ -33,23 +33,27 @@ func (h *RefactoredHandler) logSource(w dns.ResponseWriter) (clientIP, kind, via
 	} else {
 		kind = querylog.SourceInner
 	}
-	if h.ispDB != nil {
-		if v, ok := h.ispDB.Lookup(ip); ok {
+	if db := h.ispDB.Load(); db != nil {
+		if v, ok := db.Lookup(ip); ok {
 			isp = string(v)
 		}
 	}
 	return clientIP, kind, via, isp
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 // isPublicIP 判定客户端地址是否为公网可路由地址。
-// 回环、私网（含 10/8、172.16/12、192.168/16、fc00::/7）、链路本地、组播与未指定
+// 回环、私网（含 10/8、172.16/12、192.168/16、fc00::/7）、CGNAT（100.64/10）、链路本地、组播与未指定
 // 均视为非公网，归入内网，避免 127.0.0.1 之类被误判为外网。
 func isPublicIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
+	ip = normalizeAddr(ip)
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
+		cgnatPrefix.Contains(ip) {
 		return false
 	}
 	return true
@@ -166,20 +170,25 @@ func resolveHeaderClientIP(r *http.Request, trustedProxies, headers []string, co
 			continue
 		}
 
-		// XFF 可能包含多个代理，从右向左找第一个不在 trusted_proxies 内的地址
+		// XFF 可能包含多行与多个代理，倒序遍历全部 header 行，从右向左找第一个不在 trusted_proxies 内的地址
 		if name == "x-forwarded-for" {
-			parts := strings.Split(value, ",")
-			for i := len(parts) - 1; i >= 0; i-- {
-				s := strings.TrimSpace(parts[i])
-				if s == "" {
-					continue
-				}
-				ip, err := netip.ParseAddr(s)
-				if err != nil {
-					continue
-				}
-				if !addrInPrefixes(ip, trustedProxies) {
-					return normalizeAddr(ip), true
+			lines := r.Header.Values("X-Forwarded-For")
+			for li := len(lines) - 1; li >= 0; li-- {
+				parts := strings.Split(lines[li], ",")
+				for i := len(parts) - 1; i >= 0; i-- {
+					s := strings.TrimSpace(parts[i])
+					if s == "" {
+						continue
+					}
+					ip, err := netip.ParseAddr(s)
+					if err != nil {
+						// fail-closed：遇到不可解析的地址立即中止，避免继续向左采信攻击者伪造值
+						return netip.Addr{}, false
+					}
+					ip = normalizeAddr(ip)
+					if !addrInPrefixes(ip, trustedProxies) {
+						return ip, true
+					}
 				}
 			}
 		} else {
@@ -219,8 +228,12 @@ func normalizeAddr(ip netip.Addr) netip.Addr {
 	return ip
 }
 
-// addrInPrefixes 判断地址是否命中任意 CIDR 前缀
+// addrInPrefixes 判断地址是否命中任意 CIDR 前缀（先 Unmap 避免 ::ffff:10.0.0.1 绕过 IPv4 前缀）
 func addrInPrefixes(ip netip.Addr, prefixes []string) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = normalizeAddr(ip)
 	for _, p := range prefixes {
 		p = strings.TrimSpace(p)
 		if p == "" {

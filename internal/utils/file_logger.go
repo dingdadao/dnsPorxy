@@ -46,9 +46,10 @@ func (fl *FileLogger) openLogFile() error {
 		return nil
 	}
 
-	// 关闭旧文件
+	// 关闭旧文件并清空引用，避免重开失败后保留已关闭 fd
 	if fl.file != nil {
-		fl.file.Close()
+		_ = fl.file.Close()
+		fl.file = nil
 	}
 
 	// 构造新文件名
@@ -85,7 +86,9 @@ func (fl *FileLogger) Close() error {
 	defer fl.mutex.Unlock()
 
 	if fl.file != nil {
-		return fl.file.Close()
+		err := fl.file.Close()
+		fl.file = nil
+		return err
 	}
 	return nil
 }

@@ -108,3 +108,10 @@ build/dnsproxy
 # Python 缓存（测试脚本运行产物）
 __pycache__/
 *.pyc
+
+# 备份文件、本地构建与覆盖率报告、非项目目录
+*.bak
+bin/
+coverage.html
+recon/
+.dsh-vision-router/

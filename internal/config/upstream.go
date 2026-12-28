@@ -145,6 +145,9 @@ func normalizeUpstreamAddr(s string) (string, error) {
 	}
 
 	scheme, rest := SplitUpstreamScheme(s)
+	if strings.Contains(s, "://") && scheme == "" {
+		return "", fmt.Errorf("上游地址缺少协议前缀: %q", s)
+	}
 	if scheme == "" {
 		// 旧格式：裸 host:port（按 UDP 处理）
 		hostport, err := ensurePort(rest, UpstreamDefaultPort(""))

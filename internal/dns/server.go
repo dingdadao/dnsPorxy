@@ -135,19 +135,22 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Stop 停止DNS服务器
+// Stop 停止DNS服务器（在锁外执行 Shutdown，避免阻塞 IsRunning/GetStats）
 func (s *Server) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if !s.running {
+		s.mu.Unlock()
 		return
 	}
-
-	// 标记为主动停止，Start() 中 ActivateAndServe 返回后据此判断不是运行错误
 	s.stopping = true
+	s.running = false
+	netType := s.netType
+	srv := s.server
+	udpConn := s.conn
+	tcpLn := s.tcpListener
+	s.mu.Unlock()
 
-	if s.netType == "udp" {
+	if netType == "udp" {
 		s.logger.Info("🔄 [停止UDP DNS服务器] ", map[string]interface{}{
 			"rule": "UDP_SERVER_STOP",
 		})
@@ -161,27 +164,25 @@ func (s *Server) Stop() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 
-	// 关闭服务器
-	if s.server != nil {
-		if err := s.server.ShutdownContext(shutdownCtx); err != nil {
+	if srv != nil {
+		if err := srv.ShutdownContext(shutdownCtx); err != nil {
 			s.logger.Warn("⚠️ DNS服务器关闭警告", map[string]interface{}{
 				"error": err.Error(),
 			})
 		}
 	}
 
-	// 关闭连接
-	if s.netType == "udp" {
-		if s.conn != nil {
-			if err := s.conn.Close(); err != nil {
+	if netType == "udp" {
+		if udpConn != nil {
+			if err := udpConn.Close(); err != nil {
 				s.logger.Warn("⚠️ UDP连接关闭警告", map[string]interface{}{
 					"error": err.Error(),
 				})
 			}
 		}
 	} else {
-		if s.tcpListener != nil {
-			if err := s.tcpListener.Close(); err != nil {
+		if tcpLn != nil {
+			if err := tcpLn.Close(); err != nil {
 				s.logger.Warn("⚠️ TCP监听器关闭警告", map[string]interface{}{
 					"error": err.Error(),
 				})
@@ -189,13 +190,9 @@ func (s *Server) Stop() {
 		}
 	}
 
-	// 确保连接完全关闭后等待一段时间，避免端口立即被重用
-	time.Sleep(200 * time.Millisecond)
-
-	s.running = false
 	s.cancel()
 
-	if s.netType == "udp" {
+	if netType == "udp" {
 		s.logger.Info("✅ [UDP DNS服务器已停止] ", map[string]interface{}{
 			"rule": "UDP_SERVER_STOPPED",
 		})

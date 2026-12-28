@@ -11,8 +11,8 @@ import (
 const (
 	DefaultStorePath    = "./data/config.db"    // SQLite 配置库存储路径
 	DefaultQueryLogPath = "./data/query_log.db" // 解析日志库存储路径（独立于配置库）
-	DefaultWebAddr      = ":8880"               // Web 管理端默认 HTTP 监听地址
-	DefaultWebTLSAddr   = ":8843"               // Web 管理端默认 HTTPS 监听地址
+	DefaultWebAddr      = "127.0.0.1:8880"      // Web 管理端默认 HTTP 监听地址（默认仅监听回环，避免无鉴权裸露公网）
+	DefaultWebTLSAddr   = "127.0.0.1:8843"      // Web 管理端默认 HTTPS 监听地址
 	DefaultLogLevel     = "info"
 )
 
@@ -58,8 +58,12 @@ func validateECSPolicy(prefix string, ecs ECSPolicy) error {
 	if !ValidECSType(ecs.ISPType) {
 		return fmt.Errorf("%s.ecs.isp_type: 非法取值 %q（可选 telecom/unicom/mobile；自动模式 auto=true 时无需填写）", prefix, ecs.ISPType)
 	}
-	if strings.TrimSpace(ecs.Subnet) == "" {
+	subnet := strings.TrimSpace(ecs.Subnet)
+	if subnet == "" {
 		return fmt.Errorf("%s.ecs.subnet: 启用 ECS 注入时必须填写公网 IP 或 CIDR（自动模式 auto=true 时无需填写）", prefix)
+	}
+	if !ValidIPOrCIDR(subnet) {
+		return fmt.Errorf("%s.ecs.subnet: 非法 IP/CIDR %q", prefix, subnet)
 	}
 	return nil
 }
@@ -189,6 +193,16 @@ type SplitList struct {
 	EnableCloudCheck bool          // 命中该列表后是否仍做云服务检测（默认否=跳过检测与替换）
 	ECS              ECSPolicy     // 命中该列表后的 EDNS Client Subnet 策略
 	IPPrefer         string        // A/AAAA 偏好档位（空值=跟随全局默认）
+}
+
+// RateLimitConfig 入站限流与反放大配置
+type RateLimitConfig struct {
+	Enabled        bool // 是否启用按客户端 IP 的速率限制（默认关闭，避免内网大 NAT 误杀）
+	QPSPerIP       int  // 单 IP 稳态 QPS（默认 100）
+	BurstPerIP     int  // 单 IP 突发令牌桶容量（默认 200）
+	Slip           int  // RRL slip：每 N 次限流返回 1 次 TC=1 引导走 TCP（0=全部静默丢弃，默认 2）
+	BlockANY       bool // 是否拦截 QTYPE=ANY 查询（返回 NOTIMP）
+	MaxUDPRespSize int  // UDP 响应报文上限字节数（防反射放大，默认 1232）
 }
 
 // QueryLogConfig 解析日志配置：每次客户端查询记录一行（独立 SQLite 库）
@@ -351,8 +365,9 @@ type Config struct {
 	CertDefault  string
 	WebTLS       bool
 
-	// Webhook 与客户端 IP
+	// Webhook、管理端鉴权与客户端 IP
 	WebhookToken    string
+	WebAuthToken    string // 可选：非空时启用 Web 管理端鉴权（也可用环境变量 DNSPROXY_WEB_TOKEN 覆盖）
 	TrustedProxies  []string
 	ClientIPSources []string
 	ClientIPHeaders []string
@@ -360,6 +375,7 @@ type Config struct {
 	ISPGroups       []ISPGroup        // 运营商固定分组（内置 4 个，不可增删）
 	CustomGroups    []CustomGroup     // 自定义分组（按 IP/CIDR 匹配，可增删）
 	AllowACLs       []string
+	RateLimit       RateLimitConfig // 入站限流与反放大配置
 
 	// 客户端来源识别（运营商 IP 段库）
 	SourceEnabled     bool   // 是否启用运营商识别
@@ -448,12 +464,20 @@ func DefaultConfig() *Config {
 		WebTLS:       true,
 		WebTLSAddr:   DefaultWebTLSAddr,
 
-		TrustedProxies:    []string{"127.0.0.1/32", "::1/128"},
-		ClientIPSources:   []string{"static", "header", "socket"},
-		ClientIPHeaders:   []string{"cf-connecting-ip", "x-forwarded-for", "x-real-ip"},
-		ISPGroups:         []ISPGroup{},
-		CustomGroups:      []CustomGroup{},
-		AllowACLs:         []string{},
+		TrustedProxies:  []string{"127.0.0.1/32", "::1/128"},
+		ClientIPSources: []string{"static", "header", "socket"},
+		ClientIPHeaders: []string{"cf-connecting-ip", "x-forwarded-for", "x-real-ip"},
+		ISPGroups:       []ISPGroup{},
+		CustomGroups:    []CustomGroup{},
+		AllowACLs:       []string{},
+		RateLimit: RateLimitConfig{
+			Enabled:        false,
+			QPSPerIP:       100,
+			BurstPerIP:     200,
+			Slip:           2,
+			BlockANY:       false,
+			MaxUDPRespSize: 1232,
+		},
 		SourceEnabled:     true,
 		SourceDBDir:       "./data/ispdb",
 		SourceBaseURL:     "https://ispip.clang.cn",
@@ -486,9 +510,12 @@ func ValidateConfig(cfg *Config) error {
 		return fmt.Errorf("no upstream servers configured")
 	}
 
-	// 全局默认解析模式：非法值直接拒绝，避免静默失效
+	// 全局默认解析模式与偏好档位：非法值直接拒绝，避免静默失效
 	if !ValidDNSMode(cfg.DNSMode) {
 		return fmt.Errorf("dns_mode: 非法取值 %q（可选 race/failover/wrandom）", cfg.DNSMode)
+	}
+	if !ValidIPPrefer(cfg.IPPrefer) {
+		return fmt.Errorf("ip_prefer: 非法取值 %q", cfg.IPPrefer)
 	}
 	if err := validateQueryTimeout("query_timeout", cfg.QueryTimeout); err != nil {
 		return err
@@ -507,6 +534,12 @@ func ValidateConfig(cfg *Config) error {
 	for i := range cfg.SplitLists {
 		if err := normalizeUpstreamList(fmt.Sprintf("split_lists[%d].dns", i), cfg.SplitLists[i].DNS); err != nil {
 			return err
+		}
+		if !ValidDNSMode(cfg.SplitLists[i].DNSMode) {
+			return fmt.Errorf("split_lists[%d].dns_mode: 非法取值 %q（可选 race/failover/wrandom）", i, cfg.SplitLists[i].DNSMode)
+		}
+		if !ValidIPPrefer(cfg.SplitLists[i].IPPrefer) {
+			return fmt.Errorf("split_lists[%d].ip_prefer: 非法取值 %q", i, cfg.SplitLists[i].IPPrefer)
 		}
 		if err := validateQueryTimeout(fmt.Sprintf("split_lists[%d].query_timeout", i), cfg.SplitLists[i].QueryTimeout); err != nil {
 			return err
@@ -631,6 +664,42 @@ func ValidateConfig(cfg *Config) error {
 		case "", "static", "header", "socket":
 		default:
 			return fmt.Errorf("client_ip_sources: 非法取值 %q（可选 static/header/socket）", src)
+		}
+	}
+
+	if cfg.RateLimit.QPSPerIP <= 0 {
+		cfg.RateLimit.QPSPerIP = 100
+	}
+	if cfg.RateLimit.BurstPerIP <= 0 {
+		cfg.RateLimit.BurstPerIP = 200
+	}
+	if cfg.RateLimit.Slip < 0 {
+		cfg.RateLimit.Slip = 0
+	}
+	if cfg.RateLimit.MaxUDPRespSize <= 0 {
+		cfg.RateLimit.MaxUDPRespSize = 1232
+	}
+	if cfg.RateLimit.MaxUDPRespSize < 512 {
+		cfg.RateLimit.MaxUDPRespSize = 512
+	}
+	if cfg.SourceUpdateHours < 0 {
+		return fmt.Errorf("source_update_hours: 不能为负数 (%d)", cfg.SourceUpdateHours)
+	}
+	for _, acl := range cfg.AllowACLs {
+		acl = strings.TrimSpace(acl)
+		if acl == "" {
+			continue
+		}
+		if !ValidIPOrCIDR(acl) {
+			return fmt.Errorf("allow_acls: 非法 IP/CIDR %q", acl)
+		}
+	}
+	for k, v := range cfg.ClientIPStatic {
+		if !ValidIPOrCIDR(strings.TrimSpace(k)) {
+			return fmt.Errorf("client_ip_static: 非法连接 IP %q", k)
+		}
+		if _, err := netip.ParseAddr(strings.TrimSpace(v)); err != nil {
+			return fmt.Errorf("client_ip_static[%s]: 非法目标 IP %q", k, v)
 		}
 	}
 

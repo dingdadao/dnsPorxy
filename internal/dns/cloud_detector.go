@@ -1,16 +1,17 @@
 package dns
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"dnsPorxy/internal/safehttp"
 	"dnsPorxy/internal/utils"
 
 	"github.com/miekg/dns"
@@ -242,7 +243,7 @@ func (cd *CloudDetector) loadAWSRanges(filePath string) error {
 
 // IsReplaceDomain 检查域名是否为替换域名
 func (cd *CloudDetector) IsReplaceDomain(domain string) bool {
-	domain = strings.TrimSuffix(domain, ".")
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
 	cd.mu.RLock()
 	defer cd.mu.RUnlock()
 	if _, ok := cd.replaceDomains[domain]; ok {
@@ -255,15 +256,15 @@ func (cd *CloudDetector) IsReplaceDomain(domain string) bool {
 func (cd *CloudDetector) SetReplaceDomains(cfReplaceDomain, awsReplaceDomain string) {
 	cd.mu.Lock()
 	defer cd.mu.Unlock()
-	cd.cfReplaceDomain = cfReplaceDomain
-	cd.awsReplaceDomain = awsReplaceDomain
+	cd.cfReplaceDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cfReplaceDomain), "."))
+	cd.awsReplaceDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(awsReplaceDomain), "."))
 }
 
 // SetReplaceDomainsAll 登记全部替换域名（全局 + 各分组覆写），供跳过替换域名自检使用
 func (cd *CloudDetector) SetReplaceDomainsAll(domains []string) {
 	set := make(map[string]struct{}, len(domains))
 	for _, d := range domains {
-		d = strings.TrimSuffix(strings.TrimSpace(d), ".")
+		d = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
 		if d != "" {
 			set[d] = struct{}{}
 		}
@@ -330,18 +331,22 @@ func (cd *CloudDetector) DetectCloudService(msg *dns.Msg, domain string) *CloudD
 		DetectedIPs: detectedIPs,
 	}
 
+	cd.mu.RLock()
+	cfDom, awsDom := cd.cfReplaceDomain, cd.awsReplaceDomain
+	cd.mu.RUnlock()
+
 	switch cloudType {
 	case CloudTypeCloudflare:
-		result.ReplaceDomain = cd.cfReplaceDomain
+		result.ReplaceDomain = cfDom
 		cd.logger.Debug("🔍 检测到Cloudflare IP", map[string]interface{}{
 			"ips":            detectedIPs,
-			"replace_domain": cd.cfReplaceDomain,
+			"replace_domain": cfDom,
 		})
 	case CloudTypeAWS:
-		result.ReplaceDomain = cd.awsReplaceDomain
+		result.ReplaceDomain = awsDom
 		cd.logger.Debug("🔍 检测到AWS IP", map[string]interface{}{
 			"ips":            detectedIPs,
-			"replace_domain": cd.awsReplaceDomain,
+			"replace_domain": awsDom,
 		})
 	}
 
@@ -389,14 +394,17 @@ func (cd *CloudDetector) DetectCloudflareService(msg *dns.Msg) *CloudDetectionRe
 
 		// 检测Cloudflare
 		if cd.isCloudflareIP(ip) {
+			cd.mu.RLock()
+			cfDom := cd.cfReplaceDomain
+			cd.mu.RUnlock()
 			cd.logger.Debug("🔍 检测到Cloudflare IP", map[string]interface{}{
 				"ip":             ip.String(),
-				"replace_domain": cd.cfReplaceDomain,
+				"replace_domain": cfDom,
 			})
 			return &CloudDetectionResult{
 				Type:          CloudTypeCloudflare,
 				DetectedIPs:   append(detectedIPs, ip),
-				ReplaceDomain: cd.cfReplaceDomain,
+				ReplaceDomain: cfDom,
 			}
 		}
 	}
@@ -429,14 +437,17 @@ func (cd *CloudDetector) DetectAWSService(msg *dns.Msg) *CloudDetectionResult {
 
 		// 检测AWS
 		if cd.isAWSIP(ip) {
+			cd.mu.RLock()
+			awsDom := cd.awsReplaceDomain
+			cd.mu.RUnlock()
 			cd.logger.Debug("🔍 检测到AWS IP", map[string]interface{}{
 				"ip":             ip.String(),
-				"replace_domain": cd.awsReplaceDomain,
+				"replace_domain": awsDom,
 			})
 			return &CloudDetectionResult{
 				Type:          CloudTypeAWS,
 				DetectedIPs:   append(detectedIPs, ip),
-				ReplaceDomain: cd.awsReplaceDomain,
+				ReplaceDomain: awsDom,
 			}
 		}
 	}
@@ -444,12 +455,11 @@ func (cd *CloudDetector) DetectAWSService(msg *dns.Msg) *CloudDetectionResult {
 	return &CloudDetectionResult{Type: CloudTypeNone}
 }
 
-// downloadOrReadFile 下载或读取文件
+// downloadOrReadFile 下载或读取文件（原子落盘，防止损坏或错误页覆盖本地网段）
 func (cd *CloudDetector) downloadOrReadFile(url, filePath string) ([]byte, error) {
 	// 先尝试下载最新版本
 	if data, err := cd.downloadFile(url); err == nil {
-		// 保存到本地文件
-		if writeErr := os.WriteFile(filePath, data, 0644); writeErr != nil {
+		if writeErr := writeFileAtomic(filePath, data); writeErr != nil {
 			cd.logger.Warn("保存网段文件失败", map[string]interface{}{
 				"file":  filePath,
 				"error": writeErr.Error(),
@@ -467,23 +477,53 @@ func (cd *CloudDetector) downloadOrReadFile(url, filePath string) ([]byte, error
 	return os.ReadFile(filePath)
 }
 
-// downloadFile 下载文件
-func (cd *CloudDetector) downloadFile(url string) ([]byte, error) {
-	client := &http.Client{
-		Timeout: 30 * time.Second,
+func writeFileAtomic(target string, data []byte) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
-
-	resp, err := client.Get(url)
+	tmp, err := os.CreateTemp(dir, ".net-*")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
 
-	return io.ReadAll(resp.Body)
+// downloadFile 下载文件（SSRF 防护 + 大小上限 + 内容校验）
+func (cd *CloudDetector) downloadFile(url string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return safehttp.FetchBytes(ctx, url, safehttp.Options{
+		Timeout:   30 * time.Second,
+		MaxBytes:  safehttp.DefaultMaxFileBytes,
+		AllowHTTP: true,
+		Validator: safehttp.ValidateTextNotHTML,
+	})
 }
 
 // parseNetworkList 解析网络列表

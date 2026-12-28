@@ -64,6 +64,7 @@ type ConfigJSON struct {
 	CertDefault       string            `json:"cert_default"`
 	WebTLS            bool              `json:"web_tls"`
 	WebhookToken      string            `json:"webhook_token"`
+	WebAuthToken      string            `json:"web_auth_token,omitempty"`
 	TrustedProxies    stringOrList      `json:"trusted_proxies"`
 	ClientIPSources   stringOrList      `json:"client_ip_sources"`
 	ClientIPHeaders   stringOrList      `json:"client_ip_headers"`
@@ -71,10 +72,16 @@ type ConfigJSON struct {
 	ISPGroups         []ISPGroupJSON    `json:"isp_groups"`
 	CustomGroups      []CustomGroupJSON `json:"custom_groups"`
 	AllowACLs         stringOrList      `json:"allow_acls"`
+	RateLimit         RateLimitJSON     `json:"rate_limit"`
 	SourceEnabled     bool              `json:"source_enabled"`
 	SourceDBDir       string            `json:"source_db_dir"`
 	SourceBaseURL     string            `json:"source_base_url"`
 	SourceUpdateHours int               `json:"source_update_hours"`
+
+	// 记录 JSON 键是否存在，区分“老配置缺字段”与“用户显式传 false/0”
+	hasQueryLogEnabled bool
+	hasSourceEnabled   bool
+	hasMemoryBudgetMB  bool
 
 	// 以下为旧版（两组硬编码分流列表）字段，仅用于导入兼容。
 	// 读取时若 split_lists 为空则据此合成迁移；写入时不再输出。
@@ -233,11 +240,55 @@ type CacheJSON struct {
 	MemoryBudgetMB  int64  `json:"memory_budget_mb,omitempty"` // 缓存内存预算（MB），0 表示不启用自适应
 }
 
+// RateLimitJSON 入站限流与反放大配置的 JSON 表示
+type RateLimitJSON struct {
+	Enabled        bool `json:"enabled"`
+	QPSPerIP       int  `json:"qps_per_ip"`
+	BurstPerIP     int  `json:"burst_per_ip"`
+	Slip           int  `json:"slip"`
+	BlockANY       bool `json:"block_any"`
+	MaxUDPRespSize int  `json:"max_udp_resp_size"`
+}
+
 // QueryLogJSON 解析日志配置的 JSON 表示（缺字段时按默认策略启用，老配置不受影响）
 type QueryLogJSON struct {
 	Enabled   bool   `json:"enabled"`
 	Retention string `json:"retention"`
 	MaxRows   int    `json:"max_rows"`
+}
+
+// UnmarshalJSON 自定义反序列化以区分老配置缺字段与显式传入 false/0
+func (j *ConfigJSON) UnmarshalJSON(data []byte) error {
+	type alias ConfigJSON
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*j = ConfigJSON(a)
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err == nil {
+		if _, ok := raw["source_enabled"]; ok {
+			j.hasSourceEnabled = true
+		}
+		if qraw, ok := raw["query_log"]; ok {
+			var qmap map[string]json.RawMessage
+			if err := json.Unmarshal(qraw, &qmap); err == nil {
+				if _, ok := qmap["enabled"]; ok {
+					j.hasQueryLogEnabled = true
+				}
+			}
+		}
+		if craw, ok := raw["cache"]; ok {
+			var cmap map[string]json.RawMessage
+			if err := json.Unmarshal(craw, &cmap); err == nil {
+				if _, ok := cmap["memory_budget_mb"]; ok {
+					j.hasMemoryBudgetMB = true
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ToJSON 将内存配置转换为 JSON 表示
@@ -364,6 +415,7 @@ func (c *Config) ToJSON() *ConfigJSON {
 		CertDefault:       c.CertDefault,
 		WebTLS:            c.WebTLS,
 		WebhookToken:      c.WebhookToken,
+		WebAuthToken:      c.WebAuthToken,
 		TrustedProxies:    stringOrList(c.TrustedProxies),
 		ClientIPSources:   stringOrList(c.ClientIPSources),
 		ClientIPHeaders:   stringOrList(c.ClientIPHeaders),
@@ -371,6 +423,14 @@ func (c *Config) ToJSON() *ConfigJSON {
 		ISPGroups:         ispGroups,
 		CustomGroups:      customGroups,
 		AllowACLs:         stringOrList(c.AllowACLs),
+		RateLimit: RateLimitJSON{
+			Enabled:        c.RateLimit.Enabled,
+			QPSPerIP:       c.RateLimit.QPSPerIP,
+			BurstPerIP:     c.RateLimit.BurstPerIP,
+			Slip:           c.RateLimit.Slip,
+			BlockANY:       c.RateLimit.BlockANY,
+			MaxUDPRespSize: c.RateLimit.MaxUDPRespSize,
+		},
 		SourceEnabled:     c.SourceEnabled,
 		SourceDBDir:       c.SourceDBDir,
 		SourceBaseURL:     c.SourceBaseURL,
@@ -482,14 +542,20 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 	if !ValidDNSMode(j.DNSMode) {
 		return nil, fmt.Errorf("dns_mode: 非法取值 %q（可选 race/failover/wrandom）", j.DNSMode)
 	}
-	if j.DNSMode == "" {
-		j.DNSMode = def.DNSMode
+	dnsMode := j.DNSMode
+	if dnsMode == "" {
+		dnsMode = def.DNSMode
 	}
 
-	// 老配置里没有 query_log 字段（retention 与 max_rows 均为零值）时整体按默认策略，默认启用
+	// 老配置里没有 query_log 字段时整体按默认策略启用；显式传入 enabled=false 则原样保留
 	queryLog := QueryLogConfig{Enabled: j.QueryLog.Enabled, MaxRows: j.QueryLog.MaxRows}
-	if j.QueryLog.Retention == "" && j.QueryLog.MaxRows == 0 {
+	if !j.hasQueryLogEnabled && j.QueryLog.Retention == "" && j.QueryLog.MaxRows == 0 {
 		queryLog = def.QueryLog
+	} else if j.QueryLog.MaxRows <= 0 {
+		queryLog.MaxRows = def.QueryLog.MaxRows
+	}
+	if !j.hasQueryLogEnabled && queryLog.Retention == 0 && j.QueryLog.Retention == "" {
+		queryLog.Retention = def.QueryLog.Retention
 	}
 
 	cfg := &Config{
@@ -504,7 +570,7 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 		ReplaceCFAPI:        j.ReplaceCFAPI,
 		ReplaceAPICount:     j.ReplaceAPICount,
 		BackupDNS:           j.BackupDNS,
-		DNSMode:             j.DNSMode,
+		DNSMode:             dnsMode,
 		IPPrefer:            j.IPPrefer,
 		SplitLists:          splitLists,
 		CloudflareNetFile:   j.CloudflareNetFile,
@@ -592,9 +658,8 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 	cfg.ISPGroups = ispGroups
 	cfg.CustomGroups = customGroups
 
-	// 运营商识别：老配置里没有 source_* 字段（四项全为零值）时按默认策略启用。
-	// 只要任一字段有值就说明是新版写出的配置，原样尊重用户的开关选择。
-	if j.SourceDBDir == "" && j.SourceBaseURL == "" && !j.SourceEnabled && j.SourceUpdateHours == 0 {
+	// 运营商识别：老配置里没有 source_* 字段（且未显式传递 source_enabled）时按默认策略启用。
+	if !j.hasSourceEnabled && j.SourceDBDir == "" && j.SourceBaseURL == "" && !j.SourceEnabled && j.SourceUpdateHours == 0 {
 		cfg.SourceEnabled = def.SourceEnabled
 		cfg.SourceDBDir = def.SourceDBDir
 		cfg.SourceBaseURL = def.SourceBaseURL
@@ -616,6 +681,14 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 	cfg.ClientIPHeaders = []string(j.ClientIPHeaders)
 	cfg.ClientIPStatic = j.ClientIPStatic
 	cfg.AllowACLs = []string(j.AllowACLs)
+	cfg.RateLimit = RateLimitConfig{
+		Enabled:        j.RateLimit.Enabled,
+		QPSPerIP:       j.RateLimit.QPSPerIP,
+		BurstPerIP:     j.RateLimit.BurstPerIP,
+		Slip:           j.RateLimit.Slip,
+		BlockANY:       j.RateLimit.BlockANY,
+		MaxUDPRespSize: j.RateLimit.MaxUDPRespSize,
+	}
 
 	cfg.EnableDoT = j.EnableDot
 	cfg.DoTAddr = j.DotAddr
@@ -630,6 +703,7 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 	cfg.CertDefault = j.CertDefault
 	cfg.WebTLS = j.WebTLS
 	cfg.WebhookToken = j.WebhookToken
+	cfg.WebAuthToken = j.WebAuthToken
 
 	var err error
 	if cfg.Timeout, err = parseDuration(j.Timeout, def.Timeout); err != nil {
@@ -661,7 +735,12 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 		return nil, fmt.Errorf("cache.max_ttl: %w", err)
 	}
 	if j.Cache.MemoryBudgetMB > 0 {
+		if j.Cache.MemoryBudgetMB > (1 << 42) {
+			return nil, fmt.Errorf("cache.memory_budget_mb: 数值溢出 (%d)", j.Cache.MemoryBudgetMB)
+		}
 		cfg.Cache.MemoryBudget = j.Cache.MemoryBudgetMB << 20
+	} else if j.hasMemoryBudgetMB && j.Cache.MemoryBudgetMB == 0 {
+		cfg.Cache.MemoryBudget = 0
 	} else {
 		cfg.Cache.MemoryBudget = def.Cache.MemoryBudget
 	}

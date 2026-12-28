@@ -120,6 +120,9 @@ type OptimizedDNSCache struct {
 	minTTL     atomic.Int64 // TTL 下限（纳秒），0=不钳制；支持热更新
 	maxTTL     atomic.Int64 // TTL 上限（纳秒），0=不钳制；支持热更新
 	entryPool  *CacheEntryPool
+	stopOnce   sync.Once
+	stopCh     chan struct{}
+	doneCh     chan struct{}
 }
 
 // approxEntryOverhead 单个条目的结构体/字符串/指针开销估算（不含 wire 字节）
@@ -147,6 +150,8 @@ func NewOptimizedDNSCache(maxSize int, defaultTTL time.Duration) *OptimizedDNSCa
 		shardCount: shardCount,
 		hardMax:    maxSize,
 		entryPool:  NewCacheEntryPool(),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
 	}
 	cache.maxSize.Store(int64(maxSize))
 	cache.defaultTTL.Store(int64(defaultTTL))
@@ -577,17 +582,13 @@ func (c *OptimizedDNSCache) GetServe(scope, domain string, qType uint16) (Serve,
 	expireAt := entry.ExpireAt
 	rcode := entry.rcode
 	answers := entry.answers
-	shard.mu.RUnlock()
-
-	if isCloud || wire == nil || !meta.ok {
+	now := time.Now()
+	if isCloud || wire == nil || !meta.ok || now.After(expireAt) {
+		shard.mu.RUnlock()
 		return Serve{}, false
 	}
-
-	now := time.Now()
-	if now.After(expireAt) {
-		return Serve{}, false // 过期陈旧响应仍走原路径（含 TTL 调整与按需刷新）
-	}
 	entry.touchAt(now)
+	shard.mu.RUnlock()
 
 	return Serve{
 		Wire:     wire,
@@ -602,36 +603,43 @@ func (c *OptimizedDNSCache) GetServe(scope, domain string, qType uint16) (Serve,
 func (c *OptimizedDNSCache) GetCloudResponse(scope, domain string, qType uint16) (*dns.Msg, bool, int) {
 	key := c.key(scope, domain, qType)
 	shard := c.getShard(key)
+	now := time.Now()
 
 	shard.mu.RLock()
 	entry, exists := shard.store[key]
+	if !exists || !entry.IsCloud {
+		shard.mu.RUnlock()
+		return nil, false, 0
+	}
+	expireAt := entry.ExpireAt
+	storedAt := entry.StoredAt
+	cloudType := entry.CloudType
+	var resp *dns.Msg
+	if !now.After(expireAt) {
+		entry.touchAt(now)
+		if entry.CloudResponse != nil {
+			resp = entry.CloudResponse.Copy()
+		}
+	}
 	shard.mu.RUnlock()
 
-	if !exists || !entry.IsCloud {
-		return nil, false, 0
-	}
-
 	// 检查是否过期
-	if time.Now().After(entry.ExpireAt) {
-		// 异步删除过期条目
-		go func() {
-			shard.mu.Lock()
+	if now.After(expireAt) {
+		shard.mu.Lock()
+		if cur, ok := shard.store[key]; ok && cur == entry {
 			delete(shard.store, key)
-			shard.mu.Unlock()
-		}()
+			c.entryPool.Put(cur)
+		}
+		shard.mu.Unlock()
 		return nil, false, 0
 	}
-
-	// 更新最后访问时间（原子写，无需持锁）
-	entry.touch()
 
 	// 返回云响应缓存（副本，递减TTL）
-	if entry.CloudResponse != nil {
-		resp := entry.CloudResponse.Copy()
-		decrementTTLs(resp, time.Since(entry.StoredAt))
-		return resp, true, entry.CloudType
+	if resp != nil {
+		decrementTTLs(resp, now.Sub(storedAt))
+		return resp, true, cloudType
 	}
-	return nil, false, entry.CloudType
+	return nil, false, cloudType
 }
 
 // SetCloudResponse 设置云域名的替换响应缓存
@@ -689,34 +697,44 @@ func (c *OptimizedDNSCache) Get(scope, domain string, qType uint16) (*dns.Msg, b
 		rcode := entry.rcode
 		cloudResponse := entry.CloudResponse
 		expireAt := entry.ExpireAt
-		shard.mu.RUnlock()
-
-		// 命中路径只取一次当前时间，LastAccess 用原子写，不再抢分片写锁
+		// 命中路径只取一次当前时间，在读锁内完成 touchAt 与 Copy，避免 entryPool.Put 清零竞态
 		now := time.Now()
 		entry.touchAt(now)
+		var fallbackCopy, cloudCopy *dns.Msg
+		if isCloud && cloudResponse != nil {
+			cloudCopy = cloudResponse.Copy()
+		} else if !isCloud && (wire == nil || !meta.ok) && fallback != nil {
+			fallbackCopy = fallback.Copy()
+		}
+		shard.mu.RUnlock()
 
 		if now.After(expireAt) {
 			// 已缓存的负响应（NXDOMAIN）过期后不再返回陈旧值，直接删除并按未命中回源
 			if !isCloud && rcode != dns.RcodeSuccess {
 				shard.mu.Lock()
-				delete(shard.store, key)
+				if cur, ok := shard.store[key]; ok && cur == entry {
+					delete(shard.store, key)
+					c.entryPool.Put(cur)
+				}
 				shard.mu.Unlock()
 				return nil, false, false, 0
 			}
 			// 超出过期宽限：删除条目并按未命中处理，由本次请求同步回源刷新（不做后台刷新）
 			if grace := c.staleGrace(); grace <= 0 || now.After(expireAt.Add(grace)) {
 				shard.mu.Lock()
-				delete(shard.store, key)
+				if cur, ok := shard.store[key]; ok && cur == entry {
+					delete(shard.store, key)
+					c.entryPool.Put(cur)
+				}
 				shard.mu.Unlock()
 				return nil, false, false, 0
 			}
 			// 宽限内：返回旧响应（TTL 压小），交由客户端稍后重查时同步回源
-			if isCloud && cloudResponse != nil {
-				resp := cloudResponse.Copy()
-				c.adjustExpiredResponseTTL(resp, 5*time.Second)
-				return resp, true, true, cloudType
+			if isCloud && cloudCopy != nil {
+				c.adjustExpiredResponseTTL(cloudCopy, 5*time.Second)
+				return cloudCopy, true, true, cloudType
 			} else if !isCloud {
-				if resp := materialize(wire, meta, fallback); resp != nil {
+				if resp := materialize(wire, meta, fallbackCopy); resp != nil {
 					c.adjustExpiredResponseTTL(resp, 5*time.Second)
 					return resp, true, false, 0
 				}
@@ -726,15 +744,14 @@ func (c *OptimizedDNSCache) Get(scope, domain string, qType uint16) (*dns.Msg, b
 
 		// 命中统一返回副本并按缓存时长递减TTL，避免共享对象竞争（调用方无需再Copy）
 		if isCloud {
-			if cloudResponse != nil {
-				resp := cloudResponse.Copy()
-				decrementTTLs(resp, now.Sub(storedAt))
-				return resp, true, true, cloudType
+			if cloudCopy != nil {
+				decrementTTLs(cloudCopy, now.Sub(storedAt))
+				return cloudCopy, true, true, cloudType
 			}
 			return nil, true, true, cloudType
 		}
 
-		resp := materialize(wire, meta, fallback)
+		resp := materialize(wire, meta, fallbackCopy)
 		if resp == nil {
 			return nil, false, false, 0
 		}
@@ -779,79 +796,9 @@ type HotEntry struct {
 	AccessCount int       `json:"access_count"`
 }
 
-// GetWithFlight 获取缓存响应，使用单飞行模式避免重复查询
+// GetWithFlight 获取缓存响应（统一委托给 Get，避免重复实现与锁外读竞态）
 func (c *OptimizedDNSCache) GetWithFlight(scope, domain string, qType uint16) (*dns.Msg, bool, bool, int) {
-	key := c.key(scope, domain, qType)
-	shard := c.getShard(key)
-
-	shard.mu.RLock()
-	entry, exists := shard.store[key]
-	if exists {
-		// StoredAt/IsCloud/CloudResponse 等字段写入后不再变更，可在读锁内安全取出
-		storedAt := entry.StoredAt
-		isCloud := entry.IsCloud
-		cloudType := entry.CloudType
-		wire := entry.wire
-		meta := entry.wmeta
-		fallback := entry.Response
-		rcode := entry.rcode
-		cloudResponse := entry.CloudResponse
-		expireAt := entry.ExpireAt
-		shard.mu.RUnlock()
-
-		// 命中路径只取一次当前时间，LastAccess 用原子写，不再抢分片写锁
-		now := time.Now()
-		entry.touchAt(now)
-
-		if now.After(expireAt) {
-			// 已缓存的负响应（NXDOMAIN）过期后不再返回陈旧值，直接删除并按未命中回源
-			if !isCloud && rcode != dns.RcodeSuccess {
-				shard.mu.Lock()
-				delete(shard.store, key)
-				shard.mu.Unlock()
-				return nil, false, false, 0
-			}
-			// 超出过期宽限：删除条目并按未命中处理，由本次请求同步回源刷新（不做后台刷新）
-			if grace := c.staleGrace(); grace <= 0 || now.After(expireAt.Add(grace)) {
-				shard.mu.Lock()
-				delete(shard.store, key)
-				shard.mu.Unlock()
-				return nil, false, false, 0
-			}
-			// 宽限内：返回旧响应（TTL 压小），不再触发任何后台刷新
-			if isCloud && cloudResponse != nil {
-				resp := cloudResponse.Copy()
-				c.adjustExpiredResponseTTL(resp, 5*time.Second)
-				return resp, true, true, cloudType
-			} else if !isCloud {
-				if resp := materialize(wire, meta, fallback); resp != nil {
-					c.adjustExpiredResponseTTL(resp, 5*time.Second)
-					return resp, true, false, 0
-				}
-			}
-			return nil, true, isCloud, cloudType
-		}
-
-		// 命中统一返回副本并按缓存时长递减TTL，避免共享对象竞争（调用方无需再Copy）
-		if isCloud {
-			if cloudResponse != nil {
-				resp := cloudResponse.Copy()
-				decrementTTLs(resp, now.Sub(storedAt))
-				return resp, true, true, cloudType
-			}
-			return nil, true, true, cloudType
-		}
-
-		resp := materialize(wire, meta, fallback)
-		if resp == nil {
-			return nil, false, false, 0
-		}
-		decrementTTLs(resp, now.Sub(storedAt))
-		return resp, true, false, 0
-	}
-	shard.mu.RUnlock()
-
-	return nil, false, false, 0
+	return c.Get(scope, domain, qType)
 }
 
 // adjustExpiredResponseTTL 调整过期响应的TTL值
@@ -890,13 +837,9 @@ func (c *OptimizedDNSCache) IsCloud(scope, domain string, qType uint16) bool {
 
 	shard.mu.RLock()
 	entry, exists := shard.store[key]
+	isCloud := exists && entry.IsCloud
 	shard.mu.RUnlock()
-
-	if !exists {
-		return false
-	}
-
-	return entry.IsCloud
+	return isCloud
 }
 
 // Set 设置缓存响应
@@ -1104,24 +1047,18 @@ func (c *OptimizedDNSCache) ShouldRefreshWithThreshold(scope, domain string, qTy
 
 	shard.mu.RLock()
 	entry, exists := shard.store[key]
-	shard.mu.RUnlock()
-
 	if !exists {
+		shard.mu.RUnlock()
 		return false
 	}
+	expireAt := entry.ExpireAt
+	shard.mu.RUnlock()
 
-	// 计算剩余TTL
-	remainingTTL := time.Until(entry.ExpireAt)
-
-	// 如果已经过期或即将过期，不需要刷新
+	remainingTTL := time.Until(expireAt)
 	if remainingTTL <= 0 {
 		return false
 	}
-
-	// 使用传入的刷新阈值
-	shouldRefresh := remainingTTL <= refreshThreshold
-
-	return shouldRefresh
+	return remainingTTL <= refreshThreshold
 }
 
 // ShouldRefresh 检查是否应该刷新缓存（TTL剩余时间低于刷新阈值）
@@ -1131,46 +1068,34 @@ func (c *OptimizedDNSCache) ShouldRefresh(scope, domain string, qType uint16) bo
 
 	shard.mu.RLock()
 	entry, exists := shard.store[key]
-	shard.mu.RUnlock()
-
 	if !exists {
+		shard.mu.RUnlock()
 		return false
 	}
+	expireAt := entry.ExpireAt
+	refreshThreshold := entry.RefreshThreshold
+	storedAt := entry.StoredAt
+	shard.mu.RUnlock()
 
-	// 计算剩余TTL
-	remainingTTL := time.Until(entry.ExpireAt)
-
-	// 如果已经过期或即将过期，不需要刷新
+	remainingTTL := time.Until(expireAt)
 	if remainingTTL <= 0 {
 		return false
 	}
 
-	// 使用自定义刷新阈值或动态计算
-	var refreshThreshold time.Duration
-	if entry.RefreshThreshold > 0 {
-		// 使用设置的刷新阈值
-		refreshThreshold = entry.RefreshThreshold
-	} else {
-		// 动态计算：使用条目总生存时间的30%作为刷新阈值
-		totalTTL := time.Since(entry.lastAccessTime().Add(-c.defTTL())) // 计算条目的总生存时间
+	if refreshThreshold <= 0 {
+		totalTTL := expireAt.Sub(storedAt)
 		if totalTTL > 0 {
 			refreshThreshold = time.Duration(float64(totalTTL) * 0.3)
 		} else {
-			// 备用方案：使用默认TTL的30%
 			refreshThreshold = time.Duration(float64(c.defTTL()) * 0.3)
 		}
 	}
 
-	// 设置最小刷新间隔，避免过于频繁的刷新
-	minRefreshInterval := 30 * time.Second
+	const minRefreshInterval = 30 * time.Second
 	if refreshThreshold < minRefreshInterval {
 		refreshThreshold = minRefreshInterval
 	}
-
-	// 如果剩余TTL小于刷新阈值，则需要刷新
-	shouldRefresh := remainingTTL <= refreshThreshold
-
-	return shouldRefresh
+	return remainingTTL <= refreshThreshold
 }
 
 // asyncRefresh 异步刷新缓存（由外部调用）
@@ -1230,23 +1155,47 @@ func (c *OptimizedDNSCache) Unlock() {
 // CleanupExpired 清理过期条目
 func (c *OptimizedDNSCache) cleanupRoutine() {
 	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for range ticker.C {
-		// 遍历所有分片
-		for _, shard := range c.shards {
-			shard.mu.Lock()
-			for k, v := range shard.store {
-				if time.Now().After(v.ExpireAt) {
-					// 删除过期条目并放回对象池
-					delete(shard.store, k)
-					c.entryPool.Put(v)
-				}
-			}
-			shard.mu.Unlock()
+	defer func() {
+		ticker.Stop()
+		if c.doneCh != nil {
+			close(c.doneCh)
 		}
-		// 清理后重新评估容量（平均条目大小会随实际数据变化）
-		c.recalcCapacity()
+	}()
+
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			// 遍历所有分片
+			for _, shard := range c.shards {
+				shard.mu.Lock()
+				for k, v := range shard.store {
+					if now.After(v.ExpireAt) {
+						// 删除过期条目并放回对象池
+						delete(shard.store, k)
+						c.entryPool.Put(v)
+					}
+				}
+				shard.mu.Unlock()
+			}
+			// 清理后重新评估容量（平均条目大小会随实际数据变化）
+			c.recalcCapacity()
+		}
+	}
+}
+
+// Close 停止后台清理协程（幂等）
+func (c *OptimizedDNSCache) Close() {
+	if c == nil || c.stopCh == nil {
+		return
+	}
+	c.stopOnce.Do(func() {
+		close(c.stopCh)
+	})
+	if c.doneCh != nil {
+		<-c.doneCh
 	}
 }
 

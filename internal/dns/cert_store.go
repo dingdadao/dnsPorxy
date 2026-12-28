@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +18,41 @@ import (
 
 	"dnsPorxy/internal/utils"
 )
+
+// ErrCertNotFound 删除不存在的证书时返回
+var ErrCertNotFound = errors.New("证书不存在")
+
+var certNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// ValidateCertName 校验证书名称，防止路径穿越、空名称与隐藏文件
+func ValidateCertName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("证书名称不能为空")
+	}
+	if strings.HasPrefix(name, ".") || strings.Contains(name, "..") ||
+		strings.ContainsAny(name, `/\`) || !certNameRe.MatchString(name) {
+		return fmt.Errorf("非法的证书名称 %q（仅允许字母、数字、点、下划线、连字符，且不能包含 .. 或路径分隔符）", name)
+	}
+	return nil
+}
+
+// pathWithinDir 断言目标路径位于 baseDir 目录之内，防止路径穿越
+func pathWithinDir(baseDir, target string) (string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("路径超出证书目录范围: %s", target)
+	}
+	return absTarget, nil
+}
 
 // CertSource 证书来源类型
 type CertSource string
@@ -80,10 +116,39 @@ func (s *CertStore) SetDefault(name string) {
 	s.buildTLSConfig()
 }
 
-// LoadRecords 从数据库元数据加载证书（不校验磁盘存在性，调用方应保证路径有效）
+// LoadRecords 从数据库元数据加载证书（强制校验路径位于证书目录内，跳过越界或损坏条目）
 func (s *CertStore) LoadRecords(records []CertRecord) error {
 	entries := make([]certEntry, 0, len(records))
 	for _, r := range records {
+		if r.CertPath == "" || r.KeyPath == "" {
+			if s.logger != nil {
+				s.logger.Warn("⚠️ [证书路径为空，已跳过] ", map[string]interface{}{
+					"rule": "CERT_LOAD_SKIPPED",
+					"name": r.Name,
+				})
+			}
+			continue
+		}
+		if _, err := pathWithinDir(s.dir, r.CertPath); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("⚠️ [证书路径越界，已跳过] ", map[string]interface{}{
+					"rule":  "CERT_LOAD_SKIPPED",
+					"name":  r.Name,
+					"error": err.Error(),
+				})
+			}
+			continue
+		}
+		if _, err := pathWithinDir(s.dir, r.KeyPath); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("⚠️ [私钥路径越界，已跳过] ", map[string]interface{}{
+					"rule":  "CERT_LOAD_SKIPPED",
+					"name":  r.Name,
+					"error": err.Error(),
+				})
+			}
+			continue
+		}
 		cert, leaf, err := loadCertPair(r.CertPath, r.KeyPath)
 		if err != nil {
 			// 记录警告但跳过，避免一条坏证书导致整个服务起不来
@@ -168,6 +233,8 @@ func (s *CertStore) ScanDir() ([]CertRecord, error) {
 			}
 			continue
 		}
+		rec.CertPath = certPath
+		rec.KeyPath = keyPath
 		records = append(records, rec)
 	}
 
@@ -175,8 +242,12 @@ func (s *CertStore) ScanDir() ([]CertRecord, error) {
 }
 
 // AddCert 添加或更新证书（上传/webhook 用）
-// 返回元数据；若同指纹已存在则直接返回现有记录（幂等）
+// 若同指纹且同名已存在则直接返回现有记录（幂等）；同名不同指纹时原子覆盖更新
 func (s *CertStore) AddCert(name string, certPEM, keyPEM []byte, source CertSource) (*CertRecord, error) {
+	name = strings.TrimSpace(name)
+	if err := ValidateCertName(name); err != nil {
+		return nil, err
+	}
 	rec, err := s.validateAndBuildRecord(name, certPEM, keyPEM, source)
 	if err != nil {
 		return nil, err
@@ -186,18 +257,25 @@ func (s *CertStore) AddCert(name string, certPEM, keyPEM []byte, source CertSour
 		return nil, fmt.Errorf("创建证书目录失败: %w", err)
 	}
 
+	certPath, err := pathWithinDir(s.dir, filepath.Join(s.dir, name+".crt"))
+	if err != nil {
+		return nil, err
+	}
+	keyPath, err := pathWithinDir(s.dir, filepath.Join(s.dir, name+".key"))
+	if err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// 幂等：同指纹直接返回现有记录
+	// 幂等：同指纹直接返回现有记录（无论名称是否相同）
 	for _, e := range s.entries {
 		if e.Fingerprint == rec.Fingerprint {
-			return &e.CertRecord, nil
+			copied := e.CertRecord
+			return &copied, nil
 		}
 	}
-
-	certPath := filepath.Join(s.dir, name+".crt")
-	keyPath := filepath.Join(s.dir, name+".key")
 
 	// 原子落盘：先写临时文件，再 rename
 	if err := writePrivateFile(certPath, certPEM); err != nil {
@@ -218,23 +296,44 @@ func (s *CertStore) AddCert(name string, certPEM, keyPEM []byte, source CertSour
 		return nil, fmt.Errorf("落盘后重新加载证书失败: %w", err)
 	}
 
-	s.entries = append(s.entries, certEntry{CertRecord: rec, cert: cert, leaf: leaf})
+	// 同名替换更新，避免 lookup() 始终命中旧条目
+	replaced := false
+	for i := range s.entries {
+		if s.entries[i].Name == name {
+			s.entries[i] = certEntry{CertRecord: rec, cert: cert, leaf: leaf}
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.entries = append(s.entries, certEntry{CertRecord: rec, cert: cert, leaf: leaf})
+	}
 	s.buildTLSConfig()
 	return &rec, nil
 }
 
 // ReplaceCert 用同 name 更新证书（SSH 扫描/热重载用）
 func (s *CertStore) ReplaceCert(name string, certPEM, keyPEM []byte, source CertSource) (*CertRecord, error) {
+	name = strings.TrimSpace(name)
+	if err := ValidateCertName(name); err != nil {
+		return nil, err
+	}
 	rec, err := s.validateAndBuildRecord(name, certPEM, keyPEM, source)
+	if err != nil {
+		return nil, err
+	}
+
+	certPath, err := pathWithinDir(s.dir, filepath.Join(s.dir, name+".crt"))
+	if err != nil {
+		return nil, err
+	}
+	keyPath, err := pathWithinDir(s.dir, filepath.Join(s.dir, name+".key"))
 	if err != nil {
 		return nil, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	certPath := filepath.Join(s.dir, name+".crt")
-	keyPath := filepath.Join(s.dir, name+".key")
 
 	if err := writePrivateFile(certPath, certPEM); err != nil {
 		return nil, fmt.Errorf("写入证书文件失败: %w", err)
@@ -285,12 +384,16 @@ func (s *CertStore) DeleteCert(name string) error {
 		newEntries = append(newEntries, e)
 	}
 	if removed.Name == "" {
-		return fmt.Errorf("证书不存在: %s", name)
+		return fmt.Errorf("%w: %s", ErrCertNotFound, name)
 	}
 	s.entries = newEntries
 
-	_ = os.Remove(removed.CertPath)
-	_ = os.Remove(removed.KeyPath)
+	if cp, err := pathWithinDir(s.dir, removed.CertPath); err == nil {
+		_ = os.Remove(cp)
+	}
+	if kp, err := pathWithinDir(s.dir, removed.KeyPath); err == nil {
+		_ = os.Remove(kp)
+	}
 	s.buildTLSConfig()
 	return nil
 }
@@ -307,9 +410,13 @@ func (s *CertStore) Records() []CertRecord {
 	return out
 }
 
-// TLSConfig 返回当前 tls.Config（可被 TLS/QUIC 共享）
+// TLSConfig 返回当前 tls.Config 克隆（避免多个入站服务共享同一可变结构体）
 func (s *CertStore) TLSConfig() *tls.Config {
-	return s.tlsConf.Load()
+	conf := s.tlsConf.Load()
+	if conf == nil {
+		return nil
+	}
+	return conf.Clone()
 }
 
 // GetCertificate 实现 tls.Config.GetCertificate，供外部直接使用

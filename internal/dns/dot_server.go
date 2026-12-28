@@ -58,17 +58,24 @@ func (s *DoTServer) Start() error {
 
 	ln, err := tls.Listen("tcp", s.addr, conf)
 	if err != nil {
+		s.cancel()
 		s.mu.Unlock()
 		return fmt.Errorf("监听 DoT 端口失败: %w", err)
 	}
+	ln = newLimitListener(ln, 1024)
 	s.ln = ln
 
-	s.server = &dns.Server{
-		Listener: ln,
-		Handler:  protocolTagHandler{proto: querylog.ProtoDoT, next: s.handler},
-		Net:      "tcp-tls",
+	srv := &dns.Server{
+		Listener:     ln,
+		Handler:      protocolTagHandler{proto: querylog.ProtoDoT, next: s.handler},
+		Net:          "tcp-tls",
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout: func() time.Duration {
+			return 60 * time.Second
+		},
 	}
-
+	s.server = srv
 	s.running = true
 	s.mu.Unlock()
 
@@ -79,7 +86,7 @@ func (s *DoTServer) Start() error {
 
 	// 后台提供 TLS 服务；ShutdownContext 会使 ActivateAndServe 正常返回
 	go func() {
-		err := s.server.ActivateAndServe()
+		err := srv.ActivateAndServe()
 		s.mu.Lock()
 		wasStopping := !s.running
 		s.running = false
@@ -95,13 +102,17 @@ func (s *DoTServer) Start() error {
 	return nil
 }
 
-// Stop 停止 DoT 服务
+// Stop 停止 DoT 服务（在锁外执行 Shutdown，避免阻塞 IsRunning/Addr 与服务退出）
 func (s *DoTServer) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.running {
+		s.mu.Unlock()
 		return
 	}
+	s.running = false
+	srv := s.server
+	ln := s.ln
+	s.mu.Unlock()
 
 	s.logger.Info("🔄 [停止 DoT 服务器] ", map[string]interface{}{
 		"rule": "DOT_SERVER_STOP",
@@ -109,18 +120,53 @@ func (s *DoTServer) Stop() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if s.server != nil {
-		_ = s.server.ShutdownContext(ctx)
+	if srv != nil {
+		_ = srv.ShutdownContext(ctx)
 	}
-	if s.ln != nil {
-		_ = s.ln.Close()
+	if ln != nil {
+		_ = ln.Close()
 	}
 
-	time.Sleep(200 * time.Millisecond)
 	s.cancel()
 	s.logger.Info("✅ [DoT 服务器已停止] ", map[string]interface{}{
 		"rule": "DOT_SERVER_STOPPED",
 	})
+}
+
+// limitListener 限制最大并发 TLS 连接数，防止慢连接耗尽资源
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func newLimitListener(ln net.Listener, n int) net.Listener {
+	return &limitListener{Listener: ln, sem: make(chan struct{}, n)}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case l.sem <- struct{}{}:
+		return &releaseConn{Conn: c, sem: l.sem}, nil
+	default:
+		_ = c.Close()
+		return nil, fmt.Errorf("DoT 并发连接数已达上限")
+	}
+}
+
+type releaseConn struct {
+	net.Conn
+	sem  chan struct{}
+	once sync.Once
+}
+
+func (c *releaseConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.sem })
+	return err
 }
 
 // IsRunning 返回运行状态

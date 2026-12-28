@@ -49,12 +49,12 @@ func (ym *YAMLMatcher) SetDefaultDNS(defaultDNS []string) {
 	ym.mu.Unlock()
 }
 
-// RuleCount 返回本列表已加载的规则条数（用于取反列表的空清单保护）
+// RuleCount 返回本列表已加载的有效规则条数（编译失败的正则不计入，保证取反列表的空清单保护可靠）
 func (ym *YAMLMatcher) RuleCount() int {
 	ym.mu.RLock()
 	defer ym.mu.RUnlock()
 	return len(ym.exactDomains) + len(ym.domains) + len(ym.suffixes) +
-		len(ym.keywords) + len(ym.regexRules)
+		len(ym.keywords) + len(ym.regexCompiled)
 }
 
 // LoadYAMLConfig 从YAML配置加载域名规则
@@ -91,7 +91,9 @@ func (ym *YAMLMatcher) LoadYAMLConfig(configPath string) error {
 	newRegexRules := make(map[string]string) // 正则表达式规则
 	// 规则 key 在加载时统一转小写：匹配阶段不再对每条规则做 ToLower（183 条后缀规则时
 	// 每次查询要做 183 次 ToLower+HasSuffix，实测 >100µs）
-	lowerRule := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+	lowerRule := func(s string) string {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	}
 
 	var exactCount, suffixCount, keywordCount, domainCount, regexCount int
 
@@ -102,61 +104,72 @@ func (ym *YAMLMatcher) LoadYAMLConfig(configPath string) error {
 			continue
 		}
 
-		// 解析规则：空值表示沿用本列表的 DNS，匹配时再解析（保证改 DNS 可热更新）
+		// 先按规则类型前缀识别，避免 DOMAIN-REGEX 中的量词逗号（如 {1,5}）被误切分
 		dnsServer := ""
-		originalRulePattern := rule
-
-		// 处理带有DNS指定的规则（格式：'DOMAIN,example.com,DNS' 或 'DOMAIN-SUFFIX,google.com,DNS'）
-		if strings.Contains(rule, ",") {
-			parts := strings.Split(rule, ",")
-			if len(parts) >= 3 {
-				dnsServer = strings.TrimSpace(parts[2])
-				// default_dns 关键字等价于未指定，沿用本列表的 DNS
-				if dnsServer == "default_dns" {
-					dnsServer = ""
+		upper := strings.ToUpper(rule)
+		splitTypeAndPattern := func(raw, prefix string) (pattern, dns string) {
+			rest := strings.TrimSpace(raw[len(prefix):])
+			if prefix == "DOMAIN-REGEX," {
+				return rest, ""
+			}
+			if strings.Contains(rest, ",") {
+				parts := strings.SplitN(rest, ",", 2)
+				pattern = strings.TrimSpace(parts[0])
+				dns = strings.TrimSpace(parts[1])
+				if dns == "default_dns" {
+					dns = ""
 				}
+				return pattern, dns
 			}
+			return rest, ""
 		}
 
-		// rulePattern 用于类型识别，应该是规则类型+域名部分
-		rulePattern := rule
-		if strings.Contains(rule, ",") {
-			parts := strings.Split(rule, ",")
-			if len(parts) >= 2 {
-				// 保留规则类型和域名部分，去掉DNS服务器部分
-				rulePattern = strings.TrimSpace(parts[0] + "," + parts[1])
-			}
-		}
-
-		// 根据规则类型分类
 		switch {
-		case strings.HasPrefix(originalRulePattern, "DOMAIN-SUFFIX,"):
-			// DOMAIN-SUFFIX 规则：DOMAIN-SUFFIX,google.com
-			pattern := strings.TrimPrefix(rulePattern, "DOMAIN-SUFFIX,")
+		case strings.HasPrefix(upper, "DOMAIN-SUFFIX,"):
+			pattern, d := splitTypeAndPattern(rule, "DOMAIN-SUFFIX,")
+			dnsServer = d
 			newSuffixes[lowerRule(pattern)] = dnsServer
 			suffixCount++
-		case strings.HasPrefix(originalRulePattern, "DOMAIN-KEYWORD,"):
-			// DOMAIN-KEYWORD 规则：DOMAIN-KEYWORD,baidu
-			pattern := strings.TrimPrefix(rulePattern, "DOMAIN-KEYWORD,")
+		case strings.HasPrefix(upper, "DOMAIN-KEYWORD,"):
+			pattern, d := splitTypeAndPattern(rule, "DOMAIN-KEYWORD,")
+			dnsServer = d
 			newKeywords[lowerRule(pattern)] = dnsServer
 			keywordCount++
-		case strings.HasPrefix(originalRulePattern, "DOMAIN-REGEX,"):
-			// DOMAIN-REGEX 规则：DOMAIN-REGEX,pattern
-			pattern := strings.TrimPrefix(rulePattern, "DOMAIN-REGEX,")
+		case strings.HasPrefix(upper, "DOMAIN-REGEX,"):
+			pattern, d := splitTypeAndPattern(rule, "DOMAIN-REGEX,")
+			dnsServer = d
 			newRegexRules[pattern] = dnsServer
 			regexCount++
-		case strings.HasPrefix(originalRulePattern, "DOMAIN,"):
-			// DOMAIN 规则：DOMAIN,example.com
-			pattern := strings.TrimPrefix(rulePattern, "DOMAIN,")
+		case strings.HasPrefix(upper, "DOMAIN,"):
+			pattern, d := splitTypeAndPattern(rule, "DOMAIN,")
+			dnsServer = d
 			newDomains[lowerRule(pattern)] = dnsServer
 			domainCount++
 		case strings.HasPrefix(rule, "+."):
 			// 通配符格式：+.example.com 等同于 DOMAIN-SUFFIX,example.com
-			newSuffixes[lowerRule(strings.TrimPrefix(rule, "+."))] = dnsServer
+			rest := strings.TrimPrefix(rule, "+.")
+			if strings.Contains(rest, ",") {
+				parts := strings.SplitN(rest, ",", 2)
+				rest = parts[0]
+				dnsServer = strings.TrimSpace(parts[1])
+				if dnsServer == "default_dns" {
+					dnsServer = ""
+				}
+			}
+			newSuffixes[lowerRule(rest)] = dnsServer
 			suffixCount++
 		default:
 			// 默认为精确匹配
-			newExactDomains[lowerRule(rulePattern)] = dnsServer
+			rest := rule
+			if strings.Contains(rest, ",") {
+				parts := strings.SplitN(rest, ",", 2)
+				rest = parts[0]
+				dnsServer = strings.TrimSpace(parts[1])
+				if dnsServer == "default_dns" {
+					dnsServer = ""
+				}
+			}
+			newExactDomains[lowerRule(rest)] = dnsServer
 			exactCount++
 		}
 	}

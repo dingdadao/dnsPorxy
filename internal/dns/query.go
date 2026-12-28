@@ -442,6 +442,19 @@ func (h *RefactoredHandler) queryUDP(req *dns.Msg, server string) (*dns.Msg, err
 	}()
 
 	resp, _, err := client.Exchange(req, addr)
+	if err == nil && resp != nil && !resp.Truncated {
+		return resp, nil
+	}
+	// 上游响应被截断（TC=1）或 UDP 失败时自动回退 TCP 重取（RFC 1035）
+	if resp != nil && resp.Truncated || err != nil {
+		tcpResp, tcpErr := h.queryTCP(req, server)
+		if tcpErr == nil && tcpResp != nil {
+			return tcpResp, nil
+		}
+		if err == nil {
+			return resp, nil
+		}
+	}
 	return resp, err
 }
 
@@ -510,10 +523,13 @@ func (h *RefactoredHandler) queryDoH(req *dns.Msg, server string) (*dns.Msg, err
 		return nil, fmt.Errorf("DoH request failed with status: %d", httpResp.StatusCode)
 	}
 
-	// 读取响应数据
-	respData, err := io.ReadAll(httpResp.Body)
+	// 读取响应数据（DNS wire 最大 65535 字节，防止异常上游撑爆内存）
+	respData, err := io.ReadAll(io.LimitReader(httpResp.Body, 65535+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read DoH response: %w", err)
+	}
+	if len(respData) > 65535 {
+		return nil, fmt.Errorf("DoH response exceeds 65535 bytes")
 	}
 
 	// 解析DNS响应
@@ -545,8 +561,17 @@ func (h *RefactoredHandler) queryDoT(req *dns.Msg, server string) (*dns.Msg, err
 			}
 		}()
 
-		// 使用TLS连接创建dns.Conn并执行查询
+		// 使用TLS连接创建dns.Conn并设置读写期限，避免上游挂起永久阻塞 goroutine
 		dnsConn := &dns.Conn{Conn: conn.tlsConn}
+		timeout := h.getConfig().ModernTimeout
+		if timeout <= 0 {
+			timeout = 2 * time.Second
+		}
+		if err := dnsConn.SetDeadline(time.Now().Add(timeout)); err != nil {
+			discarded = true
+			h.dotConnPool.DiscardConn(conn)
+			return nil, err
+		}
 		if err := dnsConn.WriteMsg(req); err != nil {
 			// 写入失败说明连接已损坏（如服务器端断开导致的 broken pipe），
 			// 丢弃而非归还，避免后续复用死连接反复失败。
@@ -561,6 +586,12 @@ func (h *RefactoredHandler) queryDoT(req *dns.Msg, server string) (*dns.Msg, err
 			discarded = true
 			h.dotConnPool.DiscardConn(conn)
 			return nil, err
+		}
+		_ = dnsConn.SetDeadline(time.Time{})
+		if resp == nil || !resp.Response || resp.Id != req.Id {
+			discarded = true
+			h.dotConnPool.DiscardConn(conn)
+			return nil, fmt.Errorf("DoT 响应校验失败（ID/QR 不匹配）")
 		}
 
 		return resp, nil
@@ -624,9 +655,12 @@ func (h *RefactoredHandler) queryDoH3(req *dns.Msg, server string) (*dns.Msg, er
 		return nil, fmt.Errorf("DoH3 request failed with status: %d", httpResp.StatusCode)
 	}
 
-	respData, err := io.ReadAll(httpResp.Body)
+	respData, err := io.ReadAll(io.LimitReader(httpResp.Body, 65535+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read DoH3 response: %w", err)
+	}
+	if len(respData) > 65535 {
+		return nil, fmt.Errorf("DoH3 response exceeds 65535 bytes")
 	}
 
 	resp := new(dns.Msg)

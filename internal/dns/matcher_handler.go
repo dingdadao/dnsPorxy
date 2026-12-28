@@ -97,12 +97,17 @@ func sameSplitListOrder(old, cur []config.SplitList) bool {
 // UpdateConfig 应用最新配置：DNS 变更原地热更新；顺序/身份变更时重建匹配器并重载规则
 // （列表增删/文件路径/刷新间隔/enabled 变更仍需重启，见 ApplyConfig 的 restart 判定）
 func (mh *MatcherHandler) UpdateConfig(cfg *config.Config) {
-	mh.mu.Lock()
-	defer mh.mu.Unlock()
+	mh.mu.RLock()
+	needRebuild := !sameSplitListOrder(mh.config.SplitLists, cfg.SplitLists)
+	mh.mu.RUnlock()
 
-	if !sameSplitListOrder(mh.config.SplitLists, cfg.SplitLists) {
+	if needRebuild {
+		// 先在锁外完成文件 I/O 与 YAML 解析，避免长时间阻塞 DNS 热路径
+		rebuilt := mh.rebuildMatchersWithRules(cfg)
+		mh.mu.Lock()
 		mh.config = cfg
-		mh.matchers = mh.rebuildMatchersWithRules(cfg)
+		mh.matchers = rebuilt
+		mh.mu.Unlock()
 		mh.logger.Info("🔀 [分流列表顺序变更，已重建匹配器] ", map[string]interface{}{
 			"rule":  "SPLIT_LIST_REORDERED",
 			"lists": len(cfg.SplitLists),
@@ -110,12 +115,14 @@ func (mh *MatcherHandler) UpdateConfig(cfg *config.Config) {
 		return
 	}
 
+	mh.mu.Lock()
 	mh.config = cfg
 	for i, l := range cfg.SplitLists {
 		if i < len(mh.matchers) && mh.matchers[i] != nil {
 			mh.matchers[i].SetDefaultDNS(l.DNS)
 		}
 	}
+	mh.mu.Unlock()
 }
 
 // MatcherFor 返回第 i 条分流列表的匹配器
@@ -236,7 +243,12 @@ func normDNSMode(mode string) string {
 
 // InitializeConfig 加载各分流列表的域名规则文件（不存在则跳过，等待定时任务下载）
 func (mh *MatcherHandler) InitializeConfig() error {
-	for i, l := range mh.config.SplitLists {
+	mh.mu.RLock()
+	lists := make([]config.SplitList, len(mh.config.SplitLists))
+	copy(lists, mh.config.SplitLists)
+	mh.mu.RUnlock()
+
+	for i, l := range lists {
 		if !l.Enabled {
 			mh.logger.Info("⏭️ 分流列表已禁用，跳过加载", map[string]interface{}{
 				"list": l.Name,

@@ -344,13 +344,16 @@ func (pt *PerformanceTimer) End() time.Duration {
 	return duration
 }
 
-// EndWithError 结束计时并记录错误
+// EndWithError 结束计时并记录错误（拷贝 fields 避免污染调用方 map，安全处理 nil err）
 func (pt *PerformanceTimer) EndWithError(err error) time.Duration {
 	duration := time.Since(pt.startTime)
-	if pt.fields == nil {
-		pt.fields = make(map[string]interface{})
+	fields := make(map[string]interface{}, len(pt.fields)+1)
+	for k, v := range pt.fields {
+		fields[k] = v
 	}
-	pt.fields["error"] = err.Error()
-	pt.logger.WithDuration(LogError, fmt.Sprintf("❌ %s failed", pt.operation), duration, pt.fields)
+	if err != nil {
+		fields["error"] = err.Error()
+	}
+	pt.logger.WithDuration(LogError, fmt.Sprintf("❌ %s failed", pt.operation), duration, fields)
 	return duration
 }

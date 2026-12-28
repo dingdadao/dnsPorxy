@@ -89,8 +89,16 @@ func loadFile(s *snapshot, path string, isp ISP) error {
 }
 
 func insertPrefix(s *snapshot, p netip.Prefix, isp ISP) {
-	b := p.Addr().As16()
-	if p.Addr().Is4() || p.Addr().Is4In6() {
+	addr := p.Addr()
+	if addr.Is4In6() {
+		if p.Bits() < 96 {
+			return // 非法的 IPv4-mapped IPv6 前缀长度，避免 v4 trie 越界 panic
+		}
+		p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96).Masked()
+		addr = p.Addr()
+	}
+	b := addr.As16()
+	if addr.Is4() {
 		s.v4.insert(b[12:16], p.Bits(), isp)
 	} else {
 		s.v6.insert(b[:16], p.Bits(), isp)

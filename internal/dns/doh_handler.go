@@ -2,8 +2,10 @@ package dns
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +16,7 @@ import (
 const (
 	dohMediaType = "application/dns-message"
 	maxDoHBody   = 65535
+	maxDoHGetB64 = (maxDoHBody*4+2)/3 + 4
 )
 
 // dohHandler 处理 RFC 8484 DoH 查询的 HTTP handler（供 DoH/DoH3 复用）
@@ -44,24 +47,39 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		b64 := r.URL.Query().Get("dns")
-		if b64 == "" {
+		vals := r.URL.Query()["dns"]
+		if len(vals) == 0 || vals[0] == "" {
 			http.Error(w, "missing dns parameter", http.StatusBadRequest)
 			return
 		}
-		body, err = base64.RawURLEncoding.DecodeString(b64)
+		if len(vals) > 1 {
+			http.Error(w, "duplicate dns parameter", http.StatusBadRequest)
+			return
+		}
+		b64 := vals[0]
+		if len(b64) > maxDoHGetB64 {
+			http.Error(w, "dns parameter too large", http.StatusRequestURITooLong)
+			return
+		}
+		body, err = base64.RawURLEncoding.Strict().DecodeString(b64)
 		if err != nil {
 			http.Error(w, "invalid dns parameter", http.StatusBadRequest)
 			return
 		}
 	case http.MethodPost:
-		if r.Header.Get("Content-Type") != dohMediaType {
+		mt, _, merr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if merr != nil || mt != dohMediaType {
 			http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxDoHBody)
 		body, err = io.ReadAll(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "failed to read body", http.StatusBadRequest)
 			return
 		}
@@ -124,6 +142,8 @@ func (d *dohResponseWriter) WriteMsg(m *dns.Msg) error {
 	}
 	data, err := m.Pack()
 	if err != nil {
+		http.Error(d.w, "failed to pack DNS message", http.StatusInternalServerError)
+		d.written = true
 		return err
 	}
 	d.w.Header().Set("Content-Type", dohMediaType)
@@ -163,11 +183,22 @@ func (d *dohResponseWriter) Hijack() {
 }
 
 func (d *dohResponseWriter) RemoteAddr() net.Addr {
-	return &tcpAddr{d.remoteAddr}
+	netName := "tcp"
+	if d.proto == "DoH3" {
+		netName = "udp"
+	}
+	return &protoAddr{netName: netName, s: d.remoteAddr}
 }
 
 func (d *dohResponseWriter) LocalAddr() net.Addr {
-	return &tcpAddr{d.req.Host}
+	if addr, ok := d.req.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && addr != nil {
+		return addr
+	}
+	netName := "tcp"
+	if d.proto == "DoH3" {
+		netName = "udp"
+	}
+	return &protoAddr{netName: netName, s: d.req.Host}
 }
 
 // clientInfo 返回携带的客户端信息，供 ResolveClientIP 优先读取
@@ -180,27 +211,48 @@ func (d *dohResponseWriter) protocol() string {
 	return d.proto
 }
 
-// tcpAddr 是 net.Addr 的最小实现
-type tcpAddr struct {
-	s string
+type protoAddr struct {
+	netName string
+	s       string
 }
 
-func (a *tcpAddr) Network() string { return "tcp" }
-func (a *tcpAddr) String() string  { return a.s }
+func (a *protoAddr) Network() string { return a.netName }
+func (a *protoAddr) String() string  { return a.s }
 
-// minTTL 返回响应中最小 TTL，用于 Cache-Control
+// minTTL 返回响应中最小 TTL（含无 Answer 时的 SOA 负缓存 TTL），用于 Cache-Control
 func minTTL(m *dns.Msg) int {
 	if m == nil {
 		return 0
 	}
-	minT := 86400
+	var minT uint32
+	found := false
 	for _, rr := range m.Answer {
-		if int(rr.Header().Ttl) < minT {
-			minT = int(rr.Header().Ttl)
+		ttl := rr.Header().Ttl
+		if !found || ttl < minT {
+			minT = ttl
+			found = true
 		}
 	}
-	if minT == 86400 {
-		minT = 0
+	if !found {
+		for _, rr := range m.Ns {
+			if soa, ok := rr.(*dns.SOA); ok {
+				ttl := soa.Hdr.Ttl
+				if soa.Minttl < ttl {
+					ttl = soa.Minttl
+				}
+				if !found || ttl < minT {
+					minT = ttl
+					found = true
+				}
+			}
+		}
 	}
-	return minT
+	if !found {
+		return 0
+	}
+	const maxCacheControl = 86400
+	if minT > maxCacheControl {
+		return maxCacheControl
+	}
+	return int(minT)
 }
