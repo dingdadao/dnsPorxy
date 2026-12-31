@@ -135,16 +135,20 @@ func (mh *MatcherHandler) MatcherFor(i int) *YAMLMatcher {
 	return mh.matchers[i]
 }
 
-// SplitDecision 分流匹配决策：命中第一条启用中的列表后，其 DNS、解析模式、云检测开关、ECS 策略与 A/AAAA 偏好一并生效
+// SplitDecision 分流匹配决策：命中第一条启用中的列表后，其 DNS、解析模式、云检测开关、ECS 策略、A/AAAA 偏好与防污染策略一并生效
 type SplitDecision struct {
-	Matched          bool
-	DNS              []string
-	DNSMode          string
-	QueryTimeout     time.Duration // 列表级总查询超时预算（0=由调用方回退全局默认）
-	ListName         string
-	EnableCloudCheck bool
-	ECS              config.ECSPolicy
-	IPPrefer         string // 列表级 A/AAAA 偏好档位（空值=由调用方回退全局默认）
+	Matched            bool
+	DNS                []string
+	DNSMode            string
+	QueryTimeout       time.Duration // 列表级总查询超时预算（0=由调用方回退全局默认）
+	ListName           string
+	EnableCloudCheck   bool
+	ECS                config.ECSPolicy
+	IPPrefer           string // 列表级 A/AAAA 偏好档位（空值=由调用方回退全局默认）
+	DisableBackupDNS   bool   // 禁用回退全局 BackupDNS
+	FallbackNonCN      bool   // 返回非中国 IP 时自动回退 clean_dns
+	SkipPollutionCheck bool   // 跳过污染检测
+	FromSplitList      bool   // 是否真正命中了域名分流列表（区别于客户端分组兜底）
 }
 
 // MatchDomain 按配置顺序匹配分流列表，命中第一条启用中的列表即返回其决策（未命中时 Matched=false）
@@ -222,14 +226,18 @@ func (mh *MatcherHandler) MatchDomainWithin(domain string, refs []string) SplitD
 // splitDecisionFrom 由分流列表配置与命中的 DNS 组装决策
 func splitDecisionFrom(l config.SplitList, dns []string) SplitDecision {
 	return SplitDecision{
-		Matched:          true,
-		DNS:              dns,
-		DNSMode:          normDNSMode(l.DNSMode),
-		QueryTimeout:     l.QueryTimeout,
-		ListName:         l.Name,
-		EnableCloudCheck: l.EnableCloudCheck,
-		ECS:              l.ECS,
-		IPPrefer:         l.IPPrefer,
+		Matched:            true,
+		DNS:                dns,
+		DNSMode:            normDNSMode(l.DNSMode),
+		QueryTimeout:       l.QueryTimeout,
+		ListName:           l.Name,
+		EnableCloudCheck:   l.EnableCloudCheck,
+		ECS:                l.ECS,
+		IPPrefer:           l.IPPrefer,
+		DisableBackupDNS:   l.DisableBackupDNS,
+		FallbackNonCN:      l.FallbackNonCN,
+		SkipPollutionCheck: l.SkipPollutionCheck,
+		FromSplitList:      true,
 	}
 }
 

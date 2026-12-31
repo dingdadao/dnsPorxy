@@ -103,4 +103,5 @@ func insertPrefix(s *snapshot, p netip.Prefix, isp ISP) {
 	} else {
 		s.v6.insert(b[:16], p.Bits(), isp)
 	}
+	s.count++
 }

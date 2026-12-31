@@ -45,6 +45,13 @@ type SimpleModernOptimizer struct {
 	doTQueryFunc  func(*dns.Msg, string) (*dns.Msg, error)
 	doH3QueryFunc func(*dns.Msg, string) (*dns.Msg, error)
 
+	// pollutionSuspect 竞速模式防明文抢答回调：判断单条响应是否疑似污染（Bogon/GFW IP/无SOA明文空包）。
+	// 当混配加密与明文上游时，疑似污染的明文响应不得提前取消仍在飞的加密查询。
+	pollutionSuspect func(domain string, resp *dns.Msg, fromEncrypted bool) bool
+
+	// health 上游熔断器 + EWMA 延迟追踪：自动跳过连续故障的断网节点并在冷却后半开探测恢复
+	health *UpstreamHealth
+
 	// pickIndex 权重随机选台函数，默认 pickWeightedIndex；单元测试可替换以保证选台顺序确定
 	pickIndex func([]weightedUpstream, *rand.Rand) int
 }
@@ -67,6 +74,7 @@ func NewSimpleModernOptimizer(logger *utils.EnhancedLogger, timeout time.Duratio
 		retryCount:     2,
 		enableFallback: true,
 		connCache:      make(map[string]interface{}),
+		health:         NewUpstreamHealth(),
 		pickIndex:      pickWeightedIndex,
 	}
 
@@ -171,7 +179,7 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 	start := time.Now()
 
 	// 过滤有效的上游服务器
-	validUpstreams := qo.filterValidUpstreams(upstreams)
+	validUpstreams := qo.filterHealthyUpstreams(qo.filterValidUpstreams(upstreams))
 	if len(validUpstreams) == 0 {
 		return &ConcurrentQueryResult{
 			FastestResult: &QueryResult{
@@ -311,7 +319,12 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 		close(resultChan)
 	}()
 
-	// 收集结果，优先处理有效结果
+	// 收集结果，优先处理有效结果（混配加密+明文上游时，防明文污染包/无SOA空包抢答取消加密查询）
+	mixedEnc := HasMixedEncryption(validUpstreams)
+	reqDomain := ""
+	if req != nil && len(req.Question) > 0 {
+		reqDomain = strings.ToLower(strings.TrimSuffix(req.Question[0].Name, "."))
+	}
 	var allResults []*QueryResult
 	var fastestResult *QueryResult
 	var successResult *QueryResult
@@ -345,17 +358,36 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 
 			// 检查是否为有效响应
 			if result.Error == nil && result.Response != nil {
+				fromEnc := IsEncryptedUpstream(result.Server)
+				suspect := false
+				if mixedEnc && !fromEnc {
+					if qo.pollutionSuspect != nil && qo.pollutionSuspect(reqDomain, result.Response, false) {
+						suspect = true
+					} else if result.Response.Rcode == dns.RcodeSuccess && len(result.Response.Answer) == 0 && !HasSOA(result.Response) {
+						suspect = true
+					}
+				}
+
 				if result.Response.Rcode == dns.RcodeSuccess {
 					result.IsSuccess = true
 
-					// 记录第一个成功结果
-					if !hasSuccess {
+					// 记录第一个成功结果（疑似污染的明文响应仅做最后兜底，不覆盖干净结果）
+					if !hasSuccess || (!suspect && successResult != nil && !IsEncryptedUpstream(successResult.Server)) {
 						successResult = result
 						hasSuccess = true
 					}
 
 					// 检查是否有答案（更优先的结果）
 					if len(result.Response.Answer) > 0 {
+						// 混配加密上游时，疑似被 GFW/Bogon 污染的明文包不得胜出、更不得取消加密请求
+						if suspect {
+							qo.logger.Debug("🛡️ [竞速忽略疑似污染明文抢答，继续等待加密上游] ", map[string]interface{}{
+								"server": result.Server,
+								"domain": reqDomain,
+								"time":   result.ResponseTime.String(),
+							})
+							continue
+						}
 						// 记录最快的有效结果
 						if !hasValidResponse || result.ResponseTime < fastestValidTime {
 							fastestValidResult = result
@@ -385,6 +417,15 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 							}
 						}
 					} else if !hasValidResponse {
+						// 混配加密上游时，明文无 SOA 的空应答可能是抢答劫持，不得提前取消加密查询
+						if suspect {
+							qo.logger.Debug("🛡️ [竞速忽略明文无SOA空应答，继续等待加密上游] ", map[string]interface{}{
+								"server": result.Server,
+								"domain": reqDomain,
+								"time":   result.ResponseTime.String(),
+							})
+							continue
+						}
 						// NOERROR 但无应答（NODATA，RFC 2308）：海外权威对不存在的子域常返回
 						// NODATA。它和 NXDOMAIN 一样是终态有效结果，必须立即收尾，
 						// 否则会一直等到 modern_timeout（曾把境外域名查询拖满 3s）
@@ -401,6 +442,14 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 						return
 					}
 				} else if result.Response.Rcode == dns.RcodeNameError && !hasValidResponse {
+					// 混配加密上游时，明文无 SOA 的 NXDOMAIN 可能是伪造劫持，等待加密上游确认
+					if mixedEnc && !fromEnc && !HasSOA(result.Response) {
+						if !hasSuccess {
+							successResult = result
+							hasSuccess = true
+						}
+						continue
+					}
 					// NXDOMAIN 是权威否定答案（RFC 2308）：本身就是终态有效结果。
 					// 立即收尾，既不必等其它上游超时，也不能让备用DNS把它改写成垃圾IP
 					result.IsSuccess = true
@@ -426,6 +475,11 @@ func (qo *SimpleModernOptimizer) concurrentQueryCtx(ctx context.Context, req *dn
 			case quickReturnChan <- fastestValidResult:
 			default:
 				// 如果通道已满，忽略
+			}
+		} else if hasSuccess && successResult != nil {
+			select {
+			case quickReturnChan <- successResult:
+			default:
 			}
 		}
 	}()
@@ -564,7 +618,7 @@ func (qo *SimpleModernOptimizer) queryFailover(req *dns.Msg, upstreams []string,
 func (qo *SimpleModernOptimizer) queryFailoverCtx(ctx context.Context, req *dns.Msg, upstreams []string, budget time.Duration) *ConcurrentQueryResult {
 	start := time.Now()
 
-	validUpstreams := qo.filterValidUpstreams(upstreams)
+	validUpstreams := qo.filterHealthyUpstreams(qo.filterValidUpstreams(upstreams))
 	if len(validUpstreams) == 0 {
 		return &ConcurrentQueryResult{
 			FastestResult: &QueryResult{
@@ -733,7 +787,7 @@ func (qo *SimpleModernOptimizer) QueryWeightedRandom(req *dns.Msg, upstreams []s
 func (qo *SimpleModernOptimizer) QueryWeightedRandomCtx(ctx context.Context, req *dns.Msg, upstreams []string) *ConcurrentQueryResult {
 	start := time.Now()
 
-	weighted := qo.parseWeightedUpstreams(upstreams)
+	weighted := qo.filterHealthyWeighted(qo.parseWeightedUpstreams(upstreams))
 	if len(weighted) == 0 {
 		return &ConcurrentQueryResult{
 			FastestResult: &QueryResult{
@@ -924,10 +978,79 @@ func (qo *SimpleModernOptimizer) filterValidUpstreams(upstreams []string) []stri
 	return validUpstreams
 }
 
+// filterHealthyUpstreams 利用熔断器过滤掉处于冷却中的故障上游（允许半开探测）；
+// 若全部上游都处于熔断状态则原样返回，避免人为饿死查询。
+func (qo *SimpleModernOptimizer) filterHealthyUpstreams(upstreams []string) []string {
+	if qo.health == nil || len(upstreams) <= 1 {
+		return upstreams
+	}
+	healthy := make([]string, 0, len(upstreams))
+	for _, u := range upstreams {
+		if ok, _ := qo.health.Allow(u); ok {
+			healthy = append(healthy, u)
+		}
+	}
+	if len(healthy) == 0 {
+		return upstreams
+	}
+	return healthy
+}
+
+// filterHealthyWeighted 过滤熔断中的加权上游，并结合 EWMA 延迟对权重做温和动态倾斜（慢节点自动降权）
+func (qo *SimpleModernOptimizer) filterHealthyWeighted(ups []weightedUpstream) []weightedUpstream {
+	if qo.health == nil || len(ups) <= 1 {
+		return ups
+	}
+	healthy := make([]weightedUpstream, 0, len(ups))
+	for _, u := range ups {
+		if ok, _ := qo.health.Allow(u.server); ok {
+			healthy = append(healthy, u)
+		}
+	}
+	if len(healthy) == 0 {
+		healthy = ups
+	}
+	// 当未覆写 pickIndex（生产路径）且各节点已有 EWMA 采样时，向低延迟节点温和倾斜
+	if qo.pickIndex == nil {
+		adjusted := make([]weightedUpstream, len(healthy))
+		for i, u := range healthy {
+			w := u.weight
+			if w > 0 {
+				if ewma := qo.health.EWMA(u.server); ewma > 0 {
+					ms := int(ewma.Milliseconds())
+					if ms < 10 {
+						ms = 10
+					}
+					scaled := (w * 200) / ms
+					if minW := max(1, w/4); scaled < minW {
+						scaled = minW
+					}
+					if maxW := w * 4; scaled > maxW {
+						scaled = maxW
+					}
+					w = scaled
+				}
+			}
+			adjusted[i] = weightedUpstream{server: u.server, weight: w}
+		}
+		return adjusted
+	}
+	return healthy
+}
+
+// HealthSnapshot 返回全部已追踪上游的健康熔断与 EWMA 延迟快照
+func (qo *SimpleModernOptimizer) HealthSnapshot() []HealthSnapshot {
+	if qo == nil || qo.health == nil {
+		return nil
+	}
+	return qo.health.Snapshot()
+}
+
 // isValidUpstream 检查上游服务器是否有效
 func (qo *SimpleModernOptimizer) isValidUpstream(upstream string) bool {
-	// 兼容带 "#权重" 后缀的写法：校验时先剥离权重
+	// 兼容带 "#权重" 与 "@proxy" 后缀的写法：校验时先剥离后缀
 	upstream, _, _ = config.SplitUpstreamWeight(upstream)
+	upstream, _ = config.SplitUpstreamProxy(upstream)
 
 	// 支持的协议前缀
 	supportedSchemes := []string{"udp://", "tcp://", "https://", "tls://", "h3://"}
@@ -1028,6 +1151,14 @@ func (qo *SimpleModernOptimizer) queryServerCtx(ctx context.Context, req *dns.Ms
 		Server:       server,
 		ResponseTime: time.Since(start),
 		Error:        err,
+	}
+
+	if qo.health != nil {
+		if err == nil && resp != nil && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
+			qo.health.RecordSuccess(server, result.ResponseTime)
+		} else {
+			qo.health.RecordFailure(server)
+		}
 	}
 
 	if err == nil && resp != nil {

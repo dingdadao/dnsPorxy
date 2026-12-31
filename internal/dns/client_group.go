@@ -39,16 +39,19 @@ func GroupForISP(isp source.ISP, ok bool) config.ISPKey {
 // （命中哪条复用哪条的策略），全部未命中时用 FallbackDNS 兜底（覆盖全局上游）。
 // FallbackDNS 为空时调用方回退全局 upstream。
 type ClientDecision struct {
-	Matched      bool
-	Scope        string                    // 缓存隔离标识：内置分组为 ISP key，自定义组为 "c:<name>"
-	Label        string                    // 日志/展示用名称
-	SplitRefs    []string                  // 引用「上游与域名分流」里的列表名，顺序即匹配顺序
-	FallbackDNS  []string                  // 兜底上游：引用分流全部未命中时使用
-	DNSMode      string                    // race / failover，仅作用于兜底查询
-	QueryTimeout time.Duration             // 兜底查询的总超时预算；0=跟随全局 QueryTimeout
-	IPPrefer     string                    // 兜底查询的 A/AAAA 偏好档位（空值=跟随全局默认）
-	ECS          config.ECSPolicy          // 兜底查询的 EDNS Client Subnet 策略
-	CloudReplace config.CloudReplacePolicy // 本线路的云替换目标（可覆写全局）
+	Matched            bool
+	Scope              string                    // 缓存隔离标识：内置分组为 ISP/LAN key，自定义组为 "c:<name>"
+	Label              string                    // 日志/展示用名称
+	SplitRefs          []string                  // 引用「上游与域名分流」里的列表名，顺序即匹配顺序
+	FallbackDNS        []string                  // 兜底上游：引用分流全部未命中时使用
+	DNSMode            string                    // race / failover / wrandom，仅作用于兜底查询
+	QueryTimeout       time.Duration             // 兜底查询的总超时预算；0=跟随全局 QueryTimeout
+	IPPrefer           string                    // 兜底查询的 A/AAAA 偏好档位（空值=跟随全局默认）
+	ECS                config.ECSPolicy          // 兜底查询的 EDNS Client Subnet 策略
+	CloudReplace       config.CloudReplacePolicy // 本线路的云替换目标（可覆写或禁用）
+	DisableBackupDNS   bool                      // 兜底查询禁用回退全局 BackupDNS
+	FallbackNonCN      bool                      // 兜底查询返回非中国 IP 时自动回退 clean_dns
+	SkipPollutionCheck bool                      // 跳过本组兜底查询的污染检测
 }
 
 type clientGroupSnapshot struct {
@@ -126,32 +129,58 @@ func (m *ClientGroupMatcher) Match(clientIP netip.Addr) ClientDecision {
 		return ClientDecision{}
 	}
 
-	// 1. 自定义组优先，保证"机房出口/专线"这类精确需求不被运营商组抢走
+	// 1. 自定义组优先，保证"机房出口/专线/特定设备"这类精确需求不被固定组抢走
 	for _, g := range snap.custom {
 		if !g.Enabled {
 			continue
 		}
 		if matchAddrList(g.Match, clientIP) {
 			return ClientDecision{
-				Matched:      true,
-				Scope:        config.CustomScope(g.Name),
-				Label:        g.Name,
-				SplitRefs:    g.SplitRefs,
-				FallbackDNS:  g.FallbackDNS,
-				DNSMode:      normDNSMode(g.DNSMode),
-				QueryTimeout: g.QueryTimeout,
-				IPPrefer:     g.IPPrefer,
-				ECS:          g.ECS,
-				CloudReplace: g.CloudReplace,
+				Matched:            true,
+				Scope:              config.CustomScope(g.Name),
+				Label:              g.Name,
+				SplitRefs:          g.SplitRefs,
+				FallbackDNS:        g.FallbackDNS,
+				DNSMode:            normDNSMode(g.DNSMode),
+				QueryTimeout:       g.QueryTimeout,
+				IPPrefer:           g.IPPrefer,
+				ECS:                g.ECS,
+				CloudReplace:       g.CloudReplace,
+				DisableBackupDNS:   g.DisableBackupDNS,
+				FallbackNonCN:      g.FallbackNonCN,
+				SkipPollutionCheck: g.SkipPollutionCheck,
 			}
 		}
 	}
 
-	// 2. 运营商固定组
+	// 2. 内网客户端独立命中内置 lan 分组（不依赖运营商段库，且绝不落入公网 other 组）
+	if !isPublicIP(clientIP) {
+		g, exists := snap.ispGroups[config.ISPGroupLAN]
+		if !exists || !g.Enabled {
+			return ClientDecision{}
+		}
+		return ClientDecision{
+			Matched:            true,
+			Scope:              string(config.ISPGroupLAN),
+			Label:              config.ISPGroupLabel(config.ISPGroupLAN),
+			SplitRefs:          g.SplitRefs,
+			FallbackDNS:        g.FallbackDNS,
+			DNSMode:            normDNSMode(g.DNSMode),
+			QueryTimeout:       g.QueryTimeout,
+			IPPrefer:           g.IPPrefer,
+			ECS:                g.ECS,
+			CloudReplace:       g.CloudReplace,
+			DisableBackupDNS:   g.DisableBackupDNS,
+			FallbackNonCN:      g.FallbackNonCN,
+			SkipPollutionCheck: g.SkipPollutionCheck,
+		}
+	}
+
+	// 3. 公网运营商固定组（未启用运营商识别时一律不命中）
 	if snap.isp == nil {
 		return ClientDecision{}
 	}
-	key := config.ISPGroupOther // 判不出 → 其他
+	key := config.ISPGroupOther // 判不出 → 其他公网
 	if isp, ok := snap.isp.Lookup(clientIP); ok {
 		key = GroupForISP(isp, true)
 	}
@@ -160,16 +189,19 @@ func (m *ClientGroupMatcher) Match(clientIP netip.Addr) ClientDecision {
 		return ClientDecision{}
 	}
 	return ClientDecision{
-		Matched:      true,
-		Scope:        string(key),
-		Label:        config.ISPGroupLabel(key),
-		SplitRefs:    g.SplitRefs,
-		FallbackDNS:  g.FallbackDNS,
-		DNSMode:      normDNSMode(g.DNSMode),
-		QueryTimeout: g.QueryTimeout,
-		IPPrefer:     g.IPPrefer,
-		ECS:          g.ECS,
-		CloudReplace: g.CloudReplace,
+		Matched:            true,
+		Scope:              string(key),
+		Label:              config.ISPGroupLabel(key),
+		SplitRefs:          g.SplitRefs,
+		FallbackDNS:        g.FallbackDNS,
+		DNSMode:            normDNSMode(g.DNSMode),
+		QueryTimeout:       g.QueryTimeout,
+		IPPrefer:           g.IPPrefer,
+		ECS:                g.ECS,
+		CloudReplace:       g.CloudReplace,
+		DisableBackupDNS:   g.DisableBackupDNS,
+		FallbackNonCN:      g.FallbackNonCN,
+		SkipPollutionCheck: g.SkipPollutionCheck,
 	}
 }
 
@@ -186,16 +218,19 @@ func (m *ClientGroupMatcher) DecisionForScope(scope string) ClientDecision {
 		for _, g := range snap.custom {
 			if g.Name == name && g.Enabled {
 				return ClientDecision{
-					Matched:      true,
-					Scope:        config.CustomScope(g.Name),
-					Label:        g.Name,
-					SplitRefs:    g.SplitRefs,
-					FallbackDNS:  g.FallbackDNS,
-					DNSMode:      normDNSMode(g.DNSMode),
-					QueryTimeout: g.QueryTimeout,
-					IPPrefer:     g.IPPrefer,
-					ECS:          g.ECS,
-					CloudReplace: g.CloudReplace,
+					Matched:            true,
+					Scope:              config.CustomScope(g.Name),
+					Label:              g.Name,
+					SplitRefs:          g.SplitRefs,
+					FallbackDNS:        g.FallbackDNS,
+					DNSMode:            normDNSMode(g.DNSMode),
+					QueryTimeout:       g.QueryTimeout,
+					IPPrefer:           g.IPPrefer,
+					ECS:                g.ECS,
+					CloudReplace:       g.CloudReplace,
+					DisableBackupDNS:   g.DisableBackupDNS,
+					FallbackNonCN:      g.FallbackNonCN,
+					SkipPollutionCheck: g.SkipPollutionCheck,
 				}
 			}
 		}
@@ -207,16 +242,19 @@ func (m *ClientGroupMatcher) DecisionForScope(scope string) ClientDecision {
 		return ClientDecision{}
 	}
 	return ClientDecision{
-		Matched:      true,
-		Scope:        string(key),
-		Label:        config.ISPGroupLabel(key),
-		SplitRefs:    g.SplitRefs,
-		FallbackDNS:  g.FallbackDNS,
-		DNSMode:      normDNSMode(g.DNSMode),
-		QueryTimeout: g.QueryTimeout,
-		IPPrefer:     g.IPPrefer,
-		ECS:          g.ECS,
-		CloudReplace: g.CloudReplace,
+		Matched:            true,
+		Scope:              string(key),
+		Label:              config.ISPGroupLabel(key),
+		SplitRefs:          g.SplitRefs,
+		FallbackDNS:        g.FallbackDNS,
+		DNSMode:            normDNSMode(g.DNSMode),
+		QueryTimeout:       g.QueryTimeout,
+		IPPrefer:           g.IPPrefer,
+		ECS:                g.ECS,
+		CloudReplace:       g.CloudReplace,
+		DisableBackupDNS:   g.DisableBackupDNS,
+		FallbackNonCN:      g.FallbackNonCN,
+		SkipPollutionCheck: g.SkipPollutionCheck,
 	}
 }
 

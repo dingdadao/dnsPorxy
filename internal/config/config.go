@@ -40,18 +40,28 @@ func ValidECSType(t string) bool {
 
 // ECSPolicy 分流列表的 EDNS Client Subnet 策略（RFC 7871）：按手动指定的公网 IP 让上游返回对应线路的结果
 type ECSPolicy struct {
-	Enabled bool   // 是否向上游注入 ECS（关闭时命中该列表仅剥离客户端自带 ECS）
-	ISPType string // 线路类型：telecom/unicom/mobile
-	Subnet  string // 手动指定的公网 IP 或 CIDR（裸 IP 按 /24，IPv6 裸 IP 按 /56）
-	Auto    bool   // 自动模式：忽略 Subnet，按本次查询的真实客户端 IP 推导前缀（内网源不注入）
+	Enabled    bool   // 是否向上游注入 ECS（关闭时命中该列表仅剥离客户端自带 ECS）
+	ISPType    string // 线路类型：telecom/unicom/mobile
+	Subnet     string // 手动指定的公网 IP 或 CIDR（裸 IP 按 /24，IPv6 裸 IP 按 /56）
+	Auto       bool   // 自动模式：忽略 Subnet，按本次查询的真实客户端 IP 推导前缀（内网源不注入）
+	AutoV4Bits int    // 自动模式 IPv4 聚合掩码位数（0=默认 24，可配 8~32，如 20/16 降低公网碎片化）
+	AutoV6Bits int    // 自动模式 IPv6 聚合掩码位数（0=默认 56，可配 24~128，如 48）
 }
+
+var ecsCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // validateECSPolicy 校验 ECS 策略：
 //   - 手动模式（auto=false）：必须给出受支持的线路类型与公网 IP/CIDR，否则运行时静默不注入，
 //     这种「配了 ECS 但没生效」最难排查，必须在保存时就拦下；
 //   - 自动模式（auto=true）：前缀来自本次查询的真实客户端 IP，subnet/isp_type 均被忽略，
-//     留空是正常用法，不做必填校验。
+//     留空是正常用法，不做必填校验；若显式配置了 auto_v4_bits / auto_v6_bits 则校验范围。
 func validateECSPolicy(prefix string, ecs ECSPolicy) error {
+	if ecs.AutoV4Bits != 0 && (ecs.AutoV4Bits < 8 || ecs.AutoV4Bits > 32) {
+		return fmt.Errorf("%s.ecs.auto_v4_bits: 非法掩码位数 %d（合法范围 8~32）", prefix, ecs.AutoV4Bits)
+	}
+	if ecs.AutoV6Bits != 0 && (ecs.AutoV6Bits < 24 || ecs.AutoV6Bits > 128) {
+		return fmt.Errorf("%s.ecs.auto_v6_bits: 非法掩码位数 %d（合法范围 24~128）", prefix, ecs.AutoV6Bits)
+	}
 	if !ecs.Enabled || ecs.Auto {
 		return nil
 	}
@@ -77,7 +87,7 @@ func ECSPrefixLen(ip netip.Addr) int {
 }
 
 // ResolveFrom 按真实客户端地址推导待注入前缀，供 Auto 模式使用。
-// 客户端地址无效、为内网/回环/链路本地地址时返回 ok=false（不注入），避免把私网段发给上游。
+// 客户端地址无效、为内网/回环/CGNAT/链路本地/组播地址时返回 ok=false（不注入），避免把私网段发给上游。
 func (e ECSPolicy) ResolveFrom(clientIP netip.Addr) (netip.Prefix, bool) {
 	if !e.Enabled {
 		return netip.Prefix{}, false
@@ -86,10 +96,16 @@ func (e ECSPolicy) ResolveFrom(clientIP netip.Addr) (netip.Prefix, bool) {
 		return netip.Prefix{}, false
 	}
 	ip := clientIP.Unmap() // 去掉 IPv4-mapped IPv6 前缀
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || ecsCGNATPrefix.Contains(ip) {
 		return netip.Prefix{}, false
 	}
 	bits := ECSPrefixLen(ip)
+	if ip.Is4() && e.AutoV4Bits >= 8 && e.AutoV4Bits <= 32 {
+		bits = e.AutoV4Bits
+	} else if ip.Is6() && e.AutoV6Bits >= 24 && e.AutoV6Bits <= 128 {
+		bits = e.AutoV6Bits
+	}
 	if bits > ip.BitLen() {
 		return netip.Prefix{}, false
 	}
@@ -142,6 +158,35 @@ type CacheConfig struct {
 	MinTTL          time.Duration // TTL 下限：上游给的有效TTL低于它时，按它缓存（0=不启用钳制）
 	MaxTTL          time.Duration // TTL 上限：上游给的有效TTL高于它时，按它缓存（0=不启用钳制）
 	MemoryBudget    int64         // 缓存内存预算（字节）：0=不启用自适应，只用 MaxItems 硬上限
+	Optimistic      bool          // 热点临期主动预取（剩余 TTL <= 10% 且被命中时后台静默刷新）
+}
+
+// 防污染处理动作
+const (
+	PollutionActionFallback = "fallback" // 疑似污染时回退 clean_dns 重新解析
+	PollutionActionMark     = "mark"     // 仅打日志/指标标记，仍返回原应答（灰度观察）
+)
+
+// ValidPollutionAction 校验污染处理动作
+func ValidPollutionAction(a string) bool {
+	switch strings.ToLower(strings.TrimSpace(a)) {
+	case "", PollutionActionFallback, PollutionActionMark:
+		return true
+	}
+	return false
+}
+
+// AntiPollutionConfig DNS 防污染配置
+type AntiPollutionConfig struct {
+	Enabled               bool     // 是否启用污染检测（Bogon / GFW IP 池 / 明文空包保护）
+	Action                string   // fallback / mark
+	CheckBogon            bool     // 检测 Bogon / 保留 / Fake-IP 地址
+	CheckGFWIPs           bool     // 检测内置 + 自定义已知 GFW 污染 IP
+	FallbackNonCN         bool     // 国内兜底返回非中国 IP 时自动回退 clean_dns（需配置 clean_dns）
+	StripUnmatchedECS     bool     // 未命中分流列表时剥离客户端自带 ECS，防跨地区缓存串味
+	PrivateDomainSuffixes []string // 免检 Bogon/非CN 的内网域名后缀（如 local/lan/home.arpa/internal）
+	BlacklistFile         string   // 可选：自定义污染 IP/CIDR 本地文件
+	BlacklistURL          string   // 可选：自定义污染 IP/CIDR 远程 URL
 }
 
 // 分流列表的 DNS 解析模式
@@ -181,18 +226,21 @@ func ValidIPPrefer(v string) bool {
 // SplitList 域名分流列表：命中列表内域名时改用该列表的 DNS 解析
 // 数组顺序即匹配优先级，命中第一条即生效
 type SplitList struct {
-	Name             string        // 自定义名称（仅用于展示与日志）
-	Enabled          bool          // 是否启用该列表
-	Invert           bool          // 取反匹配：域名不在清单内时命中本列表（清单为空时不参与匹配）
-	DNS              []string      // 命中后使用的 DNS 服务器列表（按 DNSMode 解析；支持 udp/tcp/https/tls/h3）
-	DNSMode          string        // DNS 解析模式：race(并发竞速，默认/空值)/failover(串行故障转移)/wrandom(权重随机)
-	QueryTimeout     time.Duration // 命中该列表后的总查询超时预算；0=跟随全局 QueryTimeout（全局也为 0 则逐台累加）
-	DomainFile       string        // 域名列表本地文件路径
-	DomainURL        string        // 域名列表远程 URL（优先于本地文件）
-	Refresh          time.Duration // 列表刷新间隔
-	EnableCloudCheck bool          // 命中该列表后是否仍做云服务检测（默认否=跳过检测与替换）
-	ECS              ECSPolicy     // 命中该列表后的 EDNS Client Subnet 策略
-	IPPrefer         string        // A/AAAA 偏好档位（空值=跟随全局默认）
+	Name               string        // 自定义名称（仅用于展示与日志）
+	Enabled            bool          // 是否启用该列表
+	Invert             bool          // 取反匹配：域名不在清单内时命中本列表（清单为空时不参与匹配）
+	DNS                []string      // 命中后使用的 DNS 服务器列表（按 DNSMode 解析；支持 udp/tcp/https/tls/h3）
+	DNSMode            string        // DNS 解析模式：race(并发竞速，默认/空值)/failover(串行故障转移)/wrandom(权重随机)
+	QueryTimeout       time.Duration // 命中该列表后的总查询超时预算；0=跟随全局 QueryTimeout（全局也为 0 则逐台累加）
+	DomainFile         string        // 域名列表本地文件路径
+	DomainURL          string        // 域名列表远程 URL（优先于本地文件）
+	Refresh            time.Duration // 列表刷新间隔
+	EnableCloudCheck   bool          // 命中该列表后是否仍做云服务检测（默认否=跳过检测与替换）
+	ECS                ECSPolicy     // 命中该列表后的 EDNS Client Subnet 策略
+	IPPrefer           string        // A/AAAA 偏好档位（空值=跟随全局默认）
+	DisableBackupDNS   bool          // 禁用回退全局 BackupDNS（防加密列表超时被明文备用 DNS 污染）
+	FallbackNonCN      bool          // 命中本列表返回非中国 IP 时自动回退 clean_dns
+	SkipPollutionCheck bool          // 跳过污染检测（如内网私有域名分流列表）
 }
 
 // RateLimitConfig 入站限流与反放大配置
@@ -212,25 +260,28 @@ type QueryLogConfig struct {
 	MaxRows   int           // 最大保留条数，超出后删除最旧记录
 }
 
-// ISPKey 运营商固定分组标识（内置枚举，不可自定义；仅 4 个）
+// ISPKey 运营商/来源固定分组标识（内置枚举，不可自定义；共 5 个：内网 + 三网 + 其他公网）
 // 标识即缓存 scope，固定不变，避免"改个名字缓存全失效"
 type ISPKey string
 
 const (
+	ISPGroupLAN     ISPKey = "lan"     // 内网直连（所有非公网客户端，与公网 other 彻底隔离）
 	ISPGroupTelecom ISPKey = "telecom" // 中国电信
 	ISPGroupUnicom  ISPKey = "unicom"  // 中国联通
 	ISPGroupCMCC    ISPKey = "cmcc"    // 中国移动（含铁通）
-	ISPGroupOther   ISPKey = "other"   // 其他（未识别 / 境外 / 教育网 / 广电 / 长宽）
+	ISPGroupOther   ISPKey = "other"   // 其他公网（未识别 / 境外 / 教育网 / 广电 / 长宽）
 )
 
-// KnownISPGroups 返回全部运营商固定分组，顺序即 UI 展示顺序
+// KnownISPGroups 返回全部内置固定分组，顺序即 UI 展示顺序
 func KnownISPGroups() []ISPKey {
-	return []ISPKey{ISPGroupTelecom, ISPGroupUnicom, ISPGroupCMCC, ISPGroupOther}
+	return []ISPKey{ISPGroupLAN, ISPGroupTelecom, ISPGroupUnicom, ISPGroupCMCC, ISPGroupOther}
 }
 
 // ISPGroupLabel 返回内置展示名（完全内置，不可自定义）
 func ISPGroupLabel(k ISPKey) string {
 	switch k {
+	case ISPGroupLAN:
+		return "内网直连"
 	case ISPGroupTelecom:
 		return "中国电信"
 	case ISPGroupUnicom:
@@ -238,27 +289,29 @@ func ISPGroupLabel(k ISPKey) string {
 	case ISPGroupCMCC:
 		return "中国移动"
 	case ISPGroupOther:
-		return "其他"
+		return "其他公网"
 	}
 	return string(k)
 }
 
-// ParseISPKey 解析运营商分组标识（兼容常见别名），未知返回 ok=false
+// ParseISPKey 解析内置固定分组标识（兼容常见别名），未知返回 ok=false
 func ParseISPKey(s string) (ISPKey, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "lan", "inner", "intranet", "local", "内网", "内网直连":
+		return ISPGroupLAN, true
 	case "telecom", "chinatelecom", "电信":
 		return ISPGroupTelecom, true
 	case "unicom", "cnc", "cuc", "联通":
 		return ISPGroupUnicom, true
 	case "cmcc", "mobile", "moving", "移动":
 		return ISPGroupCMCC, true
-	case "other", "其他":
+	case "other", "其他", "其他公网":
 		return ISPGroupOther, true
 	}
 	return "", false
 }
 
-// ValidISPKey 判断是否为内置运营商分组
+// ValidISPKey 判断是否为内置固定分组
 func ValidISPKey(k ISPKey) bool {
 	for _, x := range KnownISPGroups() {
 		if x == k {
@@ -268,47 +321,86 @@ func ValidISPKey(k ISPKey) bool {
 	return false
 }
 
-// CloudReplacePolicy 云替换线路策略：分组级覆写全局云 IP 替换目标。
-// Override 为 false 时本组完全跟随全局 replace_cf_domain / replace_aws_domain / replace_cf_api；
-// 为 true 时用本组字段（空值的类型等同该类型不替换，走既有降级逻辑返回上游真实 IP）。
+// 分组云替换三态模式
+const (
+	CloudReplaceInherit  = ""         // 跟随全局（默认）
+	CloudReplaceOverride = "override" // 使用本组自定义替换目标
+	CloudReplaceDisable  = "disable"  // 本组禁用云检测与替换（直接保留真实云 IP）
+)
+
+// CloudReplacePolicy 云替换线路策略：分组级覆写或禁用全局云 IP 替换。
+// Mode 为 ""/"inherit" 且 Override=false 时跟随全局；
+// Mode=="override" 或 Override=true 时用本组目标；
+// Mode=="disable" 时本组彻底跳过云检测与替换（适合内网透明代理或境外客户端）。
 type CloudReplacePolicy struct {
-	Override  bool   // 是否覆写全局云替换目标
+	Override  bool   // 向后兼容旧字段：true 等价于 Mode="override"
+	Mode      string // ""(inherit) / "override" / "disable"
 	CFDomain  string // Cloudflare 替换域名
 	AWSDomain string // AWS 替换域名
 	CFAPI     string // CF 替换 IP 接口（非空时改从接口取 IP）
 	APICount  int    // 从替换接口取前 N 条 IP
 }
 
-// ISPGroup 运营商固定分组：来源运营商自动决定分组。
+// EffectiveMode 返回归一后的云替换模式：""(inherit) / "override" / "disable"
+func (p CloudReplacePolicy) EffectiveMode() string {
+	switch strings.ToLower(strings.TrimSpace(p.Mode)) {
+	case CloudReplaceDisable:
+		return CloudReplaceDisable
+	case CloudReplaceOverride:
+		return CloudReplaceOverride
+	}
+	if p.Override {
+		return CloudReplaceOverride
+	}
+	return CloudReplaceInherit
+}
+
+// IsDisabled 是否显式禁用云替换
+func (p CloudReplacePolicy) IsDisabled() bool {
+	return p.EffectiveMode() == CloudReplaceDisable
+}
+
+// IsOverride 是否显式覆写云替换目标
+func (p CloudReplacePolicy) IsOverride() bool {
+	return p.EffectiveMode() == CloudReplaceOverride
+}
+
+// ISPGroup 运营商/来源固定分组：内网按私有网段、外网按运营商自动决定分组。
 // 命中分组后先按 SplitRefs 引用的域名分流列表匹配（命中哪条复用哪条的策略）；
 // 全部未命中时用 FallbackDNS 兜底（覆盖全局上游），兜底查询按 DNSMode/IPPrefer/ECS 处理。
 type ISPGroup struct {
-	ISP          ISPKey             // 固定标识（唯一键，决定缓存 scope）
-	Enabled      bool               // 未启用 = 不干预，走全局默认
-	SplitRefs    []string           // 引用「上游与域名分流」里的列表名，顺序即匹配顺序（命中复用该列表 DNS/模式/ECS/偏好/云检测）
-	FallbackDNS  []string           // 兜底上游：引用分流全部未命中时使用；为空则回退全局 upstream
-	DNSMode      string             // race / failover / wrandom，仅作用于 FallbackDNS
-	QueryTimeout time.Duration      // 本组兜底查询的总超时预算；0=跟随全局（仅作用于 FallbackDNS）
-	IPPrefer     string             // 兜底查询的 A/AAAA 偏好档位（空值=跟随全局默认）
-	ECS          ECSPolicy          // 兜底查询的 EDNS Client Subnet 策略
-	CloudReplace CloudReplacePolicy // 本线路的云替换目标（可覆写全局）
+	ISP                ISPKey             // 固定标识（唯一键，决定缓存 scope）
+	Enabled            bool               // 未启用 = 不干预，走全局默认
+	SplitRefs          []string           // 引用「上游与域名分流」里的列表名，顺序即匹配顺序（命中复用该列表 DNS/模式/ECS/偏好/云检测）
+	FallbackDNS        []string           // 兜底上游：引用分流全部未命中时使用；为空则回退全局 upstream
+	DNSMode            string             // race / failover / wrandom，仅作用于 FallbackDNS
+	QueryTimeout       time.Duration      // 本组兜底查询的总超时预算；0=跟随全局（仅作用于 FallbackDNS）
+	IPPrefer           string             // 兜底查询的 A/AAAA 偏好档位（空值=跟随全局默认）
+	ECS                ECSPolicy          // 兜底查询的 EDNS Client Subnet 策略
+	CloudReplace       CloudReplacePolicy // 本线路的云替换目标（可覆写或禁用）
+	DisableBackupDNS   bool               // 兜底查询禁用回退全局 BackupDNS
+	FallbackNonCN      bool               // 兜底查询返回非中国 IP 时自动回退 clean_dns
+	SkipPollutionCheck bool               // 跳过本组兜底查询的污染检测
 }
 
 // CustomGroup 自定义分组：按 IP/CIDR 匹配，覆盖"非运营商"需求（机房出口、专线等）。
 // 路由语义与运营商分组一致：先按 SplitRefs 匹配域名分流，未命中走 FallbackDNS 兜底。
-// 越级（Priority 大的优先）排于 ISP 组之前。
+// 越级（Priority 大的优先）排于 ISP/LAN 固定组之前。
 type CustomGroup struct {
-	Name         string // 展示名
-	Enabled      bool
-	Priority     int                // 大者优先（仅自定义组之间排序；整体优先于运营商组）
-	Match        []string           // 裸 IP / CIDR（v4/v6）
-	SplitRefs    []string           // 引用「上游与域名分流」里的列表名，顺序即匹配顺序
-	FallbackDNS  []string           // 兜底上游：引用分流全部未命中时使用；为空则回退全局 upstream
-	DNSMode      string             // race / failover / wrandom，仅作用于 FallbackDNS
-	QueryTimeout time.Duration      // 本组兜底查询的总超时预算；0=跟随全局（仅作用于 FallbackDNS）
-	IPPrefer     string             // 兜底查询的 A/AAAA 偏好档位（空值=跟随全局默认）
-	ECS          ECSPolicy          // 兜底查询的 EDNS Client Subnet 策略
-	CloudReplace CloudReplacePolicy // 本线路的云替换目标（可覆写全局）
+	Name               string // 展示名
+	Enabled            bool
+	Priority           int                // 大者优先（仅自定义组之间排序；整体优先于固定组）
+	Match              []string           // 裸 IP / CIDR（v4/v6）
+	SplitRefs          []string           // 引用「上游与域名分流」里的列表名，顺序即匹配顺序
+	FallbackDNS        []string           // 兜底上游：引用分流全部未命中时使用；为空则回退全局 upstream
+	DNSMode            string             // race / failover / wrandom，仅作用于 FallbackDNS
+	QueryTimeout       time.Duration      // 本组兜底查询的总超时预算；0=跟随全局（仅作用于 FallbackDNS）
+	IPPrefer           string             // 兜底查询的 A/AAAA 偏好档位（空值=跟随全局默认）
+	ECS                ECSPolicy          // 兜底查询的 EDNS Client Subnet 策略
+	CloudReplace       CloudReplacePolicy // 本线路的云替换目标（可覆写或禁用）
+	DisableBackupDNS   bool               // 兜底查询禁用回退全局 BackupDNS
+	FallbackNonCN      bool               // 兜底查询返回非中国 IP 时自动回退 clean_dns
+	SkipPollutionCheck bool               // 跳过本组兜底查询的污染检测
 }
 
 // CustomScope 自定义分组的缓存 scope（前缀 c: 与内置 ISP key 区分，避免重名串味）
@@ -342,8 +434,15 @@ type Config struct {
 	LogFormat              string         // 日志格式：text/json
 	Cache                  CacheConfig    // 缓存配置
 	QueryLog               QueryLogConfig // 解析日志配置
-	EnableCloudflareCheck  bool           // Cloudflare IP 检测与替换开关
-	EnableAWSCheck         bool           // AWS IP 检测与替换开关
+	EnableCloudflareCheck bool                // Cloudflare IP 检测与替换开关
+	EnableAWSCheck        bool                // AWS IP 检测与替换开关
+	AWSServices           []string            // AWS 检测过滤的 service 列表（默认 ["CLOUDFRONT"]，"*" 表示全量）
+	BootstrapDNS          []string            // 解析 DoT/DoH/DoH3 上游主机名用的独立 Bootstrap DNS（纯 IP 或 host=ip）
+	CleanDNS              []string            // 可信干净加密上游（用于污染回退与非 CN IP 自动回退）
+	UpstreamProxies       []string            // 上游出站代理池（支持 socks5:// / http:// / https://，可附 #权重，自动熔断与健康选优）
+	CleanDNSUseProxy      bool                // clean_dns 是否优先经上游代理池出站（默认 true；配置代理池后生效）
+	ProxyFallbackDirect   bool                // 代理池全部故障/熔断时是否自动降级直连（默认 true）
+	AntiPollution         AntiPollutionConfig // DNS 防污染配置
 
 	// 入站加密服务
 	EnableDoT  bool
@@ -437,6 +536,7 @@ func DefaultConfig() *Config {
 			MinTTL:          10 * time.Second,
 			MaxTTL:          24 * time.Hour,
 			MemoryBudget:    64 << 20, // 64MB
+			Optimistic:      true,
 		},
 		QueryLog: QueryLogConfig{
 			Enabled:   true,
@@ -445,6 +545,21 @@ func DefaultConfig() *Config {
 		},
 		EnableCloudflareCheck: true,
 		EnableAWSCheck:        false,
+		AWSServices:           []string{"CLOUDFRONT"},
+		BootstrapDNS:          []string{},
+		CleanDNS:              []string{},
+		UpstreamProxies:       []string{},
+		CleanDNSUseProxy:      true,
+		ProxyFallbackDirect:   true,
+		AntiPollution: AntiPollutionConfig{
+			Enabled:               true,
+			Action:                PollutionActionFallback,
+			CheckBogon:            true,
+			CheckGFWIPs:           true,
+			FallbackNonCN:         false,
+			StripUnmatchedECS:     true,
+			PrivateDomainSuffixes: []string{"local", "lan", "home.arpa", "internal"},
+		},
 
 		EnableDoT:  false,
 		DoTAddr:    ":853",
@@ -531,6 +646,55 @@ func ValidateConfig(cfg *Config) error {
 	} else {
 		cfg.BackupDNS = norm
 	}
+	if err := normalizeUpstreamList("clean_dns", cfg.CleanDNS); err != nil {
+		return err
+	}
+	cfg.UpstreamProxies = normalizeRefs(cfg.UpstreamProxies)
+	for i, raw := range cfg.UpstreamProxies {
+		norm, err := NormalizeProxyURL(raw)
+		if err != nil {
+			return fmt.Errorf("upstream_proxies[%d]：%w", i, err)
+		}
+		cfg.UpstreamProxies[i] = norm
+	}
+	cfg.BootstrapDNS = normalizeRefs(cfg.BootstrapDNS)
+	for _, b := range cfg.BootstrapDNS {
+		if host, ipStr, hasEq := strings.Cut(b, "="); hasEq {
+			if strings.TrimSpace(host) == "" {
+				return fmt.Errorf("bootstrap_dns: 非法静态映射 %q", b)
+			}
+			if _, err := netip.ParseAddr(strings.TrimSpace(ipStr)); err != nil {
+				return fmt.Errorf("bootstrap_dns: 静态映射 %q 包含非法 IP", b)
+			}
+			continue
+		}
+		// 纯 IP 或 IP:port
+		addr := UpstreamDialAddr(b)
+		host := addr
+		if idx := strings.LastIndex(addr, ":"); idx > 0 {
+			host = strings.Trim(addr[:idx], "[]")
+		}
+		if _, err := netip.ParseAddr(host); err != nil {
+			return fmt.Errorf("bootstrap_dns: %q 必须为纯 IP/IP:port 或 host=ip", b)
+		}
+	}
+	cfg.AWSServices = normalizeRefs(cfg.AWSServices)
+	if len(cfg.AWSServices) == 0 {
+		cfg.AWSServices = []string{"CLOUDFRONT"}
+	}
+	if !ValidPollutionAction(cfg.AntiPollution.Action) {
+		return fmt.Errorf("anti_pollution.action: 非法取值 %q（可选 fallback/mark）", cfg.AntiPollution.Action)
+	}
+	if cfg.AntiPollution.Action == "" {
+		cfg.AntiPollution.Action = PollutionActionFallback
+	}
+	cfg.AntiPollution.BlacklistURL = strings.TrimSpace(cfg.AntiPollution.BlacklistURL)
+	if cfg.AntiPollution.BlacklistURL != "" &&
+		!strings.HasPrefix(cfg.AntiPollution.BlacklistURL, "http://") &&
+		!strings.HasPrefix(cfg.AntiPollution.BlacklistURL, "https://") {
+		return fmt.Errorf("anti_pollution.blacklist_url: 仅支持 http/https: %s", cfg.AntiPollution.BlacklistURL)
+	}
+	cfg.AntiPollution.PrivateDomainSuffixes = normalizeRefs(cfg.AntiPollution.PrivateDomainSuffixes)
 	for i := range cfg.SplitLists {
 		if err := normalizeUpstreamList(fmt.Sprintf("split_lists[%d].dns", i), cfg.SplitLists[i].DNS); err != nil {
 			return err
@@ -741,7 +905,7 @@ func ValidateConfig(cfg *Config) error {
 	for i := range cfg.ISPGroups {
 		g := &cfg.ISPGroups[i]
 		if !ValidISPKey(g.ISP) {
-			return fmt.Errorf("isp_groups[%d].isp: 非法分组标识 %q（可选 telecom/unicom/cmcc/other）", i, g.ISP)
+			return fmt.Errorf("isp_groups[%d].isp: 非法分组标识 %q（可选 lan/telecom/unicom/cmcc/other）", i, g.ISP)
 		}
 		if seenISP[g.ISP] {
 			return fmt.Errorf("isp_groups: 分组 %q 重复", g.ISP)
@@ -759,7 +923,9 @@ func ValidateConfig(cfg *Config) error {
 		if !g.Enabled {
 			continue
 		}
-		if len(g.SplitRefs) == 0 && len(g.FallbackDNS) == 0 {
+		// 允许仅以 cloud_replace(override/disable) 启用的固定组（例如仅控制内网/境外是否做云替换），
+		// 否则仍要求至少配置一条引用分流或兜底 DNS
+		if len(g.SplitRefs) == 0 && len(g.FallbackDNS) == 0 && g.CloudReplace.EffectiveMode() == CloudReplaceInherit {
 			return fmt.Errorf("isp_groups[%d]（%s）: 启用时必须至少引用一条分流规则或配置一条兜底 DNS", i, ISPGroupLabel(g.ISP))
 		}
 	}
@@ -820,8 +986,21 @@ func normalizeRefs(refs []string) []string {
 }
 
 // normalizeCloudReplacePolicy 归一化分组级云替换策略：去空白、APICount 兜底、
-// CFAPI 非空时校验协议前缀（对齐全局 replace_cf_api 的校验）
+// Mode 校验与 Override 兼容归一、CFAPI 非空时校验协议前缀（对齐全局 replace_cf_api 的校验）
 func normalizeCloudReplacePolicy(prefix string, p *CloudReplacePolicy) error {
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	switch mode {
+	case "", "inherit":
+		p.Mode = ""
+	case CloudReplaceOverride:
+		p.Mode = CloudReplaceOverride
+		p.Override = true
+	case CloudReplaceDisable:
+		p.Mode = CloudReplaceDisable
+		p.Override = false
+	default:
+		return fmt.Errorf("%s.cloud_replace.mode: 非法取值 %q（可选 inherit/override/disable）", prefix, p.Mode)
+	}
 	p.CFDomain = strings.TrimSpace(p.CFDomain)
 	p.AWSDomain = strings.TrimSpace(p.AWSDomain)
 	p.CFAPI = strings.TrimSpace(p.CFAPI)

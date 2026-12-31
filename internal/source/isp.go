@@ -115,11 +115,12 @@ func bitAt(bits []byte, i int) byte {
 	return (bits[i>>3] >> (7 - (i & 7))) & 1
 }
 
-// snapshot 不可变快照：v4/v6 两棵子树 + 版本信息
+// snapshot 不可变快照：v4/v6 两棵子树 + 版本信息 + 条目数
 type snapshot struct {
-	v4  *binaryTrie
-	v6  *binaryTrie
-	ver string
+	v4    *binaryTrie
+	v6    *binaryTrie
+	ver   string
+	count int
 }
 
 // DB 运营商来源库
@@ -132,6 +133,25 @@ func New() *DB {
 	d := &DB{}
 	d.ptr.Store(&snapshot{v4: newTrie(), v6: newTrie()})
 	return d
+}
+
+// HasData 返回段库是否已加载了至少一条中国运营商网段（用于防止空库误判所有 IP 为非 CN）
+func (d *DB) HasData() bool {
+	if d == nil {
+		return false
+	}
+	s := d.ptr.Load()
+	return s != nil && s.count > 0
+}
+
+// IsChinaIP 判断地址是否命中已加载的中国大陆运营商 IP 段。
+// 注意：调用方应结合 HasData() 判定，段库为空时本方法返回 false。
+func (d *DB) IsChinaIP(addr netip.Addr) bool {
+	if d == nil || !addr.IsValid() {
+		return false
+	}
+	_, ok := d.Lookup(addr)
+	return ok
 }
 
 // Lookup 返回 IP 归属的运营商；未命中返回 (ISPOther, false)。

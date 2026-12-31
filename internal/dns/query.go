@@ -63,12 +63,13 @@ type upstreamAnswer struct {
 }
 
 // queryWithFallback 执行上游查询（按 mode 选择竞速/串行），无有效结果时回退 BackupDNS
-// 第二个返回值是实际给出应答的上游服务器（用于解析日志），失败时为空
-//
-// budget>0 时对「全部上游尝试 + 备份兜底」施加硬性总预算：到点即返回
-// errQueryBudgetExceeded，不再让串行模式的耗时随上游数量线性膨胀（N 台 × 单台超时）。
-// budget=0 保持历史行为（逐台累加、不设总量限制）。
 func (h *RefactoredHandler) queryWithFallback(req *dns.Msg, upstreams []string, mode string, budget time.Duration) (*dns.Msg, string, error) {
+	return h.queryWithFallbackOpt(req, upstreams, mode, budget, true)
+}
+
+// queryWithFallbackOpt 支持控制是否允许回退全局 BackupDNS：
+// 当路由显式禁用 BackupDNS 或全部上游均为加密协议而 BackupDNS 为明文时，禁止回退明文以防污染。
+func (h *RefactoredHandler) queryWithFallbackOpt(req *dns.Msg, upstreams []string, mode string, budget time.Duration, allowBackup bool) (*dns.Msg, string, error) {
 	if len(upstreams) == 0 {
 		return nil, "", errors.New("no upstream servers available")
 	}
@@ -80,7 +81,7 @@ func (h *RefactoredHandler) queryWithFallback(req *dns.Msg, upstreams []string, 
 			"upstreams": len(upstreams),
 		})
 	}, func() (upstreamAnswer, error) {
-		resp, server, err := h.resolveUpstream(req, upstreams, mode, budget)
+		resp, server, err := h.resolveUpstreamOpt(req, upstreams, mode, budget, allowBackup)
 		return upstreamAnswer{resp: resp, server: server, err: err}, nil
 	})
 	if err != nil {
@@ -89,8 +90,8 @@ func (h *RefactoredHandler) queryWithFallback(req *dns.Msg, upstreams []string, 
 	return ans.resp, ans.server, ans.err
 }
 
-// resolveUpstream 实际执行上游解析与备份兜底；budget>0 时用于让串行模式提前放弃剩余上游
-func (h *RefactoredHandler) resolveUpstream(req *dns.Msg, upstreams []string, mode string, budget time.Duration) (*dns.Msg, string, error) {
+// resolveUpstreamOpt 实际执行上游解析与受控备份兜底；budget>0 时让串行模式提前放弃剩余上游
+func (h *RefactoredHandler) resolveUpstreamOpt(req *dns.Msg, upstreams []string, mode string, budget time.Duration, allowBackup bool) (*dns.Msg, string, error) {
 	start := time.Now()
 	result := h.queryUpstream(req, upstreams, mode, budget)
 
@@ -99,11 +100,14 @@ func (h *RefactoredHandler) resolveUpstream(req *dns.Msg, upstreams []string, mo
 		return result.SuccessResult.Response, result.SuccessResult.Server, nil
 	}
 
-	// 没有有效结果，尝试使用备份DNS服务器。
-	// 预算已耗尽时不再发起整份备份查询：调用方早已返回，再打一次上游只会浪费 QPS。
-	if budget <= 0 || time.Since(start) < budget {
-		if resp, ok := h.queryBackupDNS(req); ok {
-			return resp, h.getConfig().BackupDNS, nil
+	// 没有有效结果，仅在允许备份且预算未耗尽时尝试 BackupDNS：
+	// 若全部主上游都是加密协议而 BackupDNS 为明文 UDP，绝不静默降级到明文以防污染缓存。
+	if allowBackup && (budget <= 0 || time.Since(start) < budget) {
+		backup := h.getConfig().BackupDNS
+		if backup != "" && !(AllEncryptedUpstreams(upstreams) && !IsEncryptedUpstream(backup)) {
+			if resp, ok := h.queryBackupDNS(req); ok {
+				return resp, backup, nil
+			}
 		}
 	}
 
@@ -443,10 +447,15 @@ func (h *RefactoredHandler) queryUDP(req *dns.Msg, server string) (*dns.Msg, err
 
 	resp, _, err := client.Exchange(req, addr)
 	if err == nil && resp != nil && !resp.Truncated {
-		return resp, nil
+		if verr := ValidateUpstreamResponse(req, resp, true); verr == nil {
+			return resp, nil
+		} else {
+			err = verr
+			resp = nil
+		}
 	}
-	// 上游响应被截断（TC=1）或 UDP 失败时自动回退 TCP 重取（RFC 1035）
-	if resp != nil && resp.Truncated || err != nil {
+	// 上游响应被截断（TC=1）或 UDP 失败/校验异常时自动回退 TCP 重取（RFC 1035）
+	if ((resp != nil && resp.Truncated) || err != nil) && h.tcpConnPool != nil {
 		tcpResp, tcpErr := h.queryTCP(req, server)
 		if tcpErr == nil && tcpResp != nil {
 			return tcpResp, nil
@@ -458,10 +467,40 @@ func (h *RefactoredHandler) queryUDP(req *dns.Msg, server string) (*dns.Msg, err
 	return resp, err
 }
 
-// queryTCP 执行TCP DNS查询
+// queryTCP 执行TCP DNS查询（支持 @proxy 经代理池隧道出站，代理全故障时按配置降级直连）
 func (h *RefactoredHandler) queryTCP(req *dns.Msg, server string) (*dns.Msg, error) {
-	// 归一化为 host:port（tcp://1.1.1.1 → 1.1.1.1:53）
+	// 归一化为 host:port（tcp://1.1.1.1@proxy → 1.1.1.1:53）
 	addr := config.UpstreamDialAddr(server)
+	_, useProxy := config.SplitUpstreamProxy(server)
+
+	if useProxy && h.proxyPool != nil && h.proxyPool.Enabled() {
+		timeout := h.getConfig().Timeout
+		if timeout <= 0 {
+			timeout = 2 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		conn, derr := h.proxyPool.DialContext(ctx, "tcp", addr)
+		cancel()
+		if derr == nil {
+			defer conn.Close()
+			dc := &dns.Conn{Conn: conn}
+			_ = dc.SetDeadline(time.Now().Add(timeout))
+			if err := dc.WriteMsg(req); err != nil {
+				return nil, err
+			}
+			resp, err := dc.ReadMsg()
+			if err != nil {
+				return nil, err
+			}
+			if verr := ValidateUpstreamResponse(req, resp, true); verr != nil {
+				return nil, verr
+			}
+			return resp, nil
+		}
+		if !h.proxyPool.FallbackDirect() {
+			return nil, fmt.Errorf("TCP proxy dial failed: %w", derr)
+		}
+	}
 
 	// 使用连接池获取客户端
 	client := h.tcpConnPool.GetClient(addr, h.getConfig().Timeout)
@@ -472,16 +511,23 @@ func (h *RefactoredHandler) queryTCP(req *dns.Msg, server string) (*dns.Msg, err
 	}()
 
 	resp, _, err := client.Exchange(req, addr)
-	return resp, err
+	if err != nil {
+		return nil, err
+	}
+	if verr := ValidateUpstreamResponse(req, resp, true); verr != nil {
+		return nil, verr
+	}
+	return resp, nil
 }
 
-// queryDoH 执行DoH DNS查询
+// queryDoH 执行DoH DNS查询（支持 @proxy 经代理池隧道出站）
 func (h *RefactoredHandler) queryDoH(req *dns.Msg, server string) (*dns.Msg, error) {
-	// 使用连接池获取HTTP客户端
+	// 使用连接池获取HTTP客户端（含 @proxy 标记的 server 拥有独立代理 Transport）
 	client := h.dohConnPool.GetClient(server)
 
-	// 解析URL
-	u, err := url.Parse(server)
+	// 解析URL前剥离 @proxy 标记
+	rawURL, _ := config.SplitUpstreamProxy(server)
+	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid DoH URL: %w", err)
 	}
@@ -532,10 +578,13 @@ func (h *RefactoredHandler) queryDoH(req *dns.Msg, server string) (*dns.Msg, err
 		return nil, fmt.Errorf("DoH response exceeds 65535 bytes")
 	}
 
-	// 解析DNS响应
+	// 解析DNS响应并执行 RFC 5452 校验 + 剥离越权 Extra 粘合记录
 	resp := new(dns.Msg)
 	if err := resp.Unpack(respData); err != nil {
 		return nil, fmt.Errorf("failed to unpack DNS response: %w", err)
+	}
+	if verr := ValidateUpstreamResponse(req, resp, false); verr != nil {
+		return nil, fmt.Errorf("DoH response validation failed: %w", verr)
 	}
 
 	return resp, nil
@@ -588,10 +637,10 @@ func (h *RefactoredHandler) queryDoT(req *dns.Msg, server string) (*dns.Msg, err
 			return nil, err
 		}
 		_ = dnsConn.SetDeadline(time.Time{})
-		if resp == nil || !resp.Response || resp.Id != req.Id {
+		if verr := ValidateUpstreamResponse(req, resp, true); verr != nil {
 			discarded = true
 			h.dotConnPool.DiscardConn(conn)
-			return nil, fmt.Errorf("DoT 响应校验失败（ID/QR 不匹配）")
+			return nil, fmt.Errorf("DoT 响应校验失败: %w", verr)
 		}
 
 		return resp, nil
@@ -666,6 +715,9 @@ func (h *RefactoredHandler) queryDoH3(req *dns.Msg, server string) (*dns.Msg, er
 	resp := new(dns.Msg)
 	if err := resp.Unpack(respData); err != nil {
 		return nil, fmt.Errorf("failed to unpack DoH3 response: %w", err)
+	}
+	if verr := ValidateUpstreamResponse(req, resp, false); verr != nil {
+		return nil, fmt.Errorf("DoH3 response validation failed: %w", verr)
 	}
 	return resp, nil
 }

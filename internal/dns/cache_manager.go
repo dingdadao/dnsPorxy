@@ -86,6 +86,9 @@ func NewCacheManager(cfg *config.Config, logger *utils.EnhancedLogger) *CacheMan
 	// 内存预算传导（启用后容量由预算自适应）
 	cm.cache.SetMemoryBudget(cfg.Cache.MemoryBudget)
 
+	// 热点临期预取开关传导
+	cm.cache.SetOptimistic(cfg.Cache.Optimistic)
+
 	// 按需刷新模式下不启动定期扫描任务
 	// if cfg.Cache.EnableAsyncRefresh {
 	// 	go cm.startCacheScanTask()
@@ -125,6 +128,8 @@ func (cm *CacheManager) UpdateConfig(cfg *config.Config) {
 	cm.cache.SetTTLBounds(cfg.Cache.MinTTL, cfg.Cache.MaxTTL)
 	// 内存预算热更新传导（容量随之重算）
 	cm.cache.SetMemoryBudget(cfg.Cache.MemoryBudget)
+	// 热点临期预取热更新传导
+	cm.cache.SetOptimistic(cfg.Cache.Optimistic)
 }
 
 // ApplyTTLBounds 对外暴露 TTL 钳制，供响应出口在直出上游响应时复用同一套规则
@@ -174,8 +179,7 @@ func (cm *CacheManager) GetScoped(scope, domain string, qtype uint16) (*dns.Msg,
 }
 
 // GetServeScoped 命中快路径：返回预打包字节，供处理器直接打补丁写出。
-// 仅在「未过期 + 非云条目 + 有可用预打包字节」时返回 true；
-// 云条目、过期陈旧响应、打包失败一律返回 false，由调用方回退到 GetScoped 的重建路径。
+// 同时支持普通条目与已预打包的云替换条目；过期陈旧响应与不可打包条目返回 false，交由 GetWithMetaScoped 处理。
 func (cm *CacheManager) GetServeScoped(scope, domain string, qtype uint16) (Serve, bool) {
 	timer := cm.logger.StartTimer("cache_get", map[string]interface{}{
 		"domain": domain,
@@ -185,6 +189,21 @@ func (cm *CacheManager) GetServeScoped(scope, domain string, qtype uint16) (Serv
 	defer timer.End()
 
 	return cm.cache.GetServe(scope, domain, qtype)
+}
+
+// GetWithMetaScoped 获取缓存响应及完整状态（新鲜/陈旧/临期刷新/云替换接口版本）
+func (cm *CacheManager) GetWithMetaScoped(scope, domain string, qtype uint16) CacheHitMeta {
+	return cm.cache.GetWithMeta(scope, domain, qtype)
+}
+
+// PeekStaleScoped 在上游 SERVFAIL 时取回宽限内的成功旧响应（RFC 8767）
+func (cm *CacheManager) PeekStaleScoped(scope, domain string, qtype uint16) (*dns.Msg, bool) {
+	return cm.cache.PeekStale(scope, domain, qtype)
+}
+
+// DeleteScoped 删除指定作用域的缓存条目
+func (cm *CacheManager) DeleteScoped(scope, domain string, qtype uint16) {
+	cm.cache.Delete(scope, domain, qtype)
 }
 
 // GetCloudResponse 获取云域名的替换响应缓存（默认 scope "-"）
@@ -286,6 +305,15 @@ func (cm *CacheManager) SetCloudResponse(domain string, qtype uint16, response *
 
 // SetCloudResponseScoped 设置指定 scope 的云域名的替换响应缓存
 func (cm *CacheManager) SetCloudResponseScoped(scope, domain string, qtype uint16, response *dns.Msg, cloudType int, customTTL ...time.Duration) {
+	ttl := cm.getConfig().Cache.TTL
+	if len(customTTL) > 0 {
+		ttl = customTTL[0]
+	}
+	cm.SetCloudResponseWithMetaScoped(scope, domain, qtype, response, cloudType, ttl, "", 0)
+}
+
+// SetCloudResponseWithMetaScoped 设置指定 scope 的云替换响应缓存（同时支持 wire 快路径与 API 版本联动）
+func (cm *CacheManager) SetCloudResponseWithMetaScoped(scope, domain string, qtype uint16, response *dns.Msg, cloudType int, ttl time.Duration, apiKey string, apiVer uint64) {
 	timer := cm.logger.StartTimer("cache_set_cloud", map[string]interface{}{
 		"domain":     domain,
 		"qtype":      dns.TypeToString[qtype],
@@ -300,20 +328,11 @@ func (cm *CacheManager) SetCloudResponseScoped(scope, domain string, qtype uint1
 		})
 		return
 	}
-
-	// 使用自定义TTL或默认TTL
-	ttl := cm.getConfig().Cache.TTL
-	if len(customTTL) > 0 {
-		ttl = customTTL[0]
+	if ttl <= 0 {
+		ttl = cm.getConfig().Cache.TTL
 	}
 
-	cm.cache.SetCloudResponse(scope, domain, qtype, response, cloudType, ttl)
-
-	cm.logger.Info("📋 [缓存设置-云响应] ", map[string]interface{}{
-		"domain":     domain,
-		"rule":       "CACHE_SET_CLOUD",
-		"cloud_type": cloudType,
-	})
+	cm.cache.SetCloudResponseWithMeta(scope, domain, qtype, response, cloudType, ttl, apiKey, apiVer)
 
 	cm.logger.Debug("☁️ 云响应缓存详细信息", map[string]interface{}{
 		"domain":     domain,
@@ -321,13 +340,9 @@ func (cm *CacheManager) SetCloudResponseScoped(scope, domain string, qtype uint1
 		"cloud_type": cloudType,
 		"ttl":        ttl.String(),
 		"answers":    len(response.Answer),
+		"api_ver":    apiVer,
 		"operation":  "cloud_response_cached",
 	})
-
-	// 如果TTL较短，提交异步刷新任务（不再在这里检查，移到Get时检查）
-	// if cm.getConfig().Cache.EnableAsyncRefresh && ttl <= cm.getConfig().Cache.RefreshThreshold {
-	//     cm.submitAsyncRefresh(domain, qtype, time.Now().Add(ttl), 1) // 高优先级
-	// }
 }
 
 // IsCloud 检查域名是否为云服务域名
@@ -412,10 +427,15 @@ func (cm *CacheManager) SetScoped(scope, domain string, qtype uint16, response *
 	}
 
 	// 非成功响应缓存策略（对齐 AdGuard Home）：
-	//   NXDOMAIN 且 Authority 段含 SOA → 负缓存（RFC 2308，TTL 取最小记录 TTL）
-	//   SERVFAIL → 短缓存 15s，避免上游抖动被放大成连续失败
+	//   NXDOMAIN 且 Authority 段含 SOA → 负缓存（RFC 2308）
+	//   SERVFAIL → 短缓存 15s（若该 key 已有宽限内成功旧值则绝不覆盖！）
 	//   其余非成功响应 → 不缓存
 	if response.Rcode != dns.RcodeSuccess {
+		if response.Rcode == dns.RcodeServerFailure {
+			if _, hasStale := cm.cache.PeekStale(scope, domain, qtype); hasStale {
+				return
+			}
+		}
 		if ttl, ok := nonSuccessCacheTTL(response); ok {
 			cm.cache.SetWithTTL(scope, domain, qtype, response, isCloud, ttl, cloudType...)
 			cm.logger.Debug("非成功响应已缓存", map[string]interface{}{
@@ -432,6 +452,15 @@ func (cm *CacheManager) SetScoped(scope, domain string, qtype uint16, response *
 			"rcode":  dns.RcodeToString[response.Rcode],
 		})
 		return
+	}
+
+	// NOERROR 且 Answer 为空（NODATA）：遵循 RFC 2308 按 Authority SOA TTL 负缓存，
+	// 避免用较长的默认兜底 TTL 粘住临时空响应
+	if len(response.Answer) == 0 {
+		if ttl, ok := cacheableNegativeTTL(response); ok {
+			cm.cache.SetWithTTL(scope, domain, qtype, response, isCloud, ttl, cloudType...)
+			return
+		}
 	}
 
 	// 缓存普通成功响应
@@ -526,10 +555,15 @@ func nonSuccessCacheTTL(m *dns.Msg) (time.Duration, bool) {
 	return cacheableNegativeTTL(m)
 }
 
-// cacheableNegativeTTL 判定非成功响应是否可做负缓存并返回其 TTL（RFC 2308，与 dnsproxy 一致）：
-// 仅 NXDOMAIN 且 Authority 段含 SOA、不含 NS 时可缓存；TTL 取整条响应中最小的记录 TTL
+// cacheableNegativeTTL 判定否定响应（NXDOMAIN 或 NOERROR+空 Answer 的 NODATA）是否可做负缓存并返回其 TTL（RFC 2308 §5）：
+// 仅 Authority 段含 SOA、不含 NS 时可缓存；TTL 取 min(SOA.Header.Ttl, SOA.Minttl, 响应中最小正 TTL)
 func cacheableNegativeTTL(m *dns.Msg) (time.Duration, bool) {
-	if m == nil || m.Rcode != dns.RcodeNameError {
+	if m == nil {
+		return 0, false
+	}
+	isNX := m.Rcode == dns.RcodeNameError
+	isNODATA := m.Rcode == dns.RcodeSuccess && len(m.Answer) == 0
+	if !isNX && !isNODATA {
 		return 0, false
 	}
 	var hasSOA, hasNS bool
@@ -538,9 +572,12 @@ func cacheableNegativeTTL(m *dns.Msg) (time.Duration, bool) {
 		if rr == nil {
 			continue
 		}
-		switch rr.(type) {
+		switch v := rr.(type) {
 		case *dns.SOA:
 			hasSOA = true
+			if v.Minttl > 0 && (minTTL == 0 || v.Minttl < minTTL) {
+				minTTL = v.Minttl
+			}
 		case *dns.NS:
 			hasNS = true
 		}
@@ -551,6 +588,9 @@ func cacheableNegativeTTL(m *dns.Msg) (time.Duration, bool) {
 	for _, sec := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
 		for _, rr := range sec {
 			if rr == nil {
+				continue
+			}
+			if _, isOPT := rr.(*dns.OPT); isOPT {
 				continue
 			}
 			if t := rr.Header().Ttl; t > 0 && (minTTL == 0 || t < minTTL) {

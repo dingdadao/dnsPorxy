@@ -30,12 +30,13 @@ type Registry struct {
 
 	queryLogDropped atomic.Int64
 
-	mu       sync.RWMutex
-	queries  map[string]*atomic.Int64
-	upErrors map[string]*atomic.Int64
-	buckets  []atomic.Int64
-	durCount atomic.Int64
-	durSumNS atomic.Int64
+	mu        sync.RWMutex
+	queries   map[string]*atomic.Int64
+	upErrors  map[string]*atomic.Int64
+	pollution map[string]*atomic.Int64
+	buckets   []atomic.Int64
+	durCount  atomic.Int64
+	durSumNS  atomic.Int64
 }
 
 // Default is the process-wide metrics registry.
@@ -47,6 +48,7 @@ func NewRegistry() *Registry {
 		startTime: time.Now(),
 		queries:   make(map[string]*atomic.Int64),
 		upErrors:  make(map[string]*atomic.Int64),
+		pollution: make(map[string]*atomic.Int64),
 		buckets:   make([]atomic.Int64, len(durationBuckets)),
 	}
 }
@@ -121,6 +123,18 @@ func (r *Registry) IncUpstreamError(protocol, reason string) {
 	}
 	key := fmt.Sprintf(`protocol=%q,reason=%q`, protocol, reason)
 	r.getCounter(r.upErrors, key).Add(1)
+}
+
+// IncPollution increments anti-pollution event counter by (reason, action).
+func (r *Registry) IncPollution(reason, action string) {
+	if reason == "" {
+		reason = "unknown"
+	}
+	if action == "" {
+		action = "fallback"
+	}
+	key := fmt.Sprintf(`reason=%q,action=%q`, reason, action)
+	r.getCounter(r.pollution, key).Add(1)
 }
 
 // IncGuardDrop increments inbound guard drop counter for reason: acl|ratelimit|any.
@@ -198,6 +212,11 @@ func (r *Registry) WritePrometheus(w io.Writer, cache CacheSnapshot, queryLogDro
 		eKeys = append(eKeys, k)
 	}
 	sort.Strings(eKeys)
+	pKeys := make([]string, 0, len(r.pollution))
+	for k := range r.pollution {
+		pKeys = append(pKeys, k)
+	}
+	sort.Strings(pKeys)
 	r.mu.RUnlock()
 
 	fmt.Fprintln(w, "# HELP dnsproxy_queries_total Total handled DNS queries.")
@@ -219,6 +238,17 @@ func (r *Registry) WritePrometheus(w io.Writer, cache CacheSnapshot, queryLogDro
 		r.mu.RUnlock()
 		if c != nil {
 			fmt.Fprintf(w, "dnsproxy_upstream_errors_total{%s} %d\n", k, c.Load())
+		}
+	}
+
+	fmt.Fprintln(w, "# HELP dnsproxy_pollution_events_total Anti-pollution detections by reason and action.")
+	fmt.Fprintln(w, "# TYPE dnsproxy_pollution_events_total counter")
+	for _, k := range pKeys {
+		r.mu.RLock()
+		c := r.pollution[k]
+		r.mu.RUnlock()
+		if c != nil {
+			fmt.Fprintf(w, "dnsproxy_pollution_events_total{%s} %d\n", k, c.Load())
 		}
 	}
 

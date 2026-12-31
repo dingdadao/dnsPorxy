@@ -1,10 +1,12 @@
 package dns
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,7 +40,16 @@ type ReplaceAPIClient struct {
 	ips       []netip.Addr
 	fetchedAt time.Time
 
-	refreshing atomic.Bool // 后台刷新单飞标志，避免并发重复取接口
+	version    atomic.Uint64 // IP 列表每次变化递增，供云缓存校验实现新优选 IP 秒级生效
+	refreshing atomic.Bool   // 后台刷新单飞标志，避免并发重复取接口
+}
+
+// Version 返回当前接口 IP 列表的版本号（IP 列表变更时递增）
+func (c *ReplaceAPIClient) Version() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.version.Load()
 }
 
 // replaceAPIClientOpts 默认启用 SSRF 防护；仅供本包单元测试覆盖 AllowPrivateIPs 连接 httptest.NewServer
@@ -102,8 +113,12 @@ func (c *ReplaceAPIClient) fetch() ([]netip.Addr, error) {
 	}
 
 	c.mu.Lock()
+	changed := !slices.Equal(c.ips, ips)
 	c.ips = ips
 	c.fetchedAt = time.Now()
+	if changed || c.version.Load() == 0 {
+		c.version.Add(1)
+	}
 	c.mu.Unlock()
 
 	c.logger.Info("🌐 [替换接口已刷新] ", map[string]interface{}{
@@ -139,20 +154,18 @@ func (c *ReplaceAPIClient) request() ([]netip.Addr, error) {
 	return ips, nil
 }
 
-// parseReplaceAPIIPs 解析接口文本，每行形如 "104.24.64.153:443#联通CF_LAX 184.45ms 14.78MB/s"：
-// 取首个字段中 "#" 之前、去掉 ":端口" 的 IPv4，按出现顺序去重，最多返回 limit 个（limit<=0 视为 1）
+// parseReplaceAPIIPs 解析接口响应，兼容两种常见格式：
+//  1. JSON 数组：[{"ip":"104.16.197.41",...}] 或 ["104.16.197.41:443", ...]
+//  2. 纯文本逐行："104.24.64.153:443#联通CF_LAX 184.45ms 14.78MB/s"
+// 按出现顺序去重，最多返回 limit 个 IPv4（limit<=0 视为 1）。
 func parseReplaceAPIIPs(body string, limit int) []netip.Addr {
 	if limit <= 0 {
 		limit = 1
 	}
 	var out []netip.Addr
 	seen := make(map[netip.Addr]bool)
-	for _, line := range strings.Split(body, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		host := fields[0]
+	addRaw := func(raw string) bool {
+		host := strings.TrimSpace(raw)
 		if i := strings.IndexByte(host, '#'); i >= 0 {
 			host = host[:i]
 		}
@@ -161,11 +174,47 @@ func parseReplaceAPIIPs(body string, limit int) []netip.Addr {
 		}
 		addr, err := netip.ParseAddr(host)
 		if err != nil || !addr.Is4() || seen[addr] {
-			continue
+			return false
 		}
 		seen[addr] = true
 		out = append(out, addr)
-		if len(out) >= limit {
+		return len(out) >= limit
+	}
+
+	trimmed := strings.TrimSpace(body)
+	if strings.HasPrefix(trimmed, "[") {
+		var objs []struct {
+			IP string `json:"ip"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &objs); err == nil {
+			for _, o := range objs {
+				if addRaw(o.IP) {
+					return out
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		var strs []string
+		if err := json.Unmarshal([]byte(trimmed), &strs); err == nil {
+			for _, s := range strs {
+				if addRaw(s) {
+					return out
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+
+	for _, line := range strings.Split(body, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if addRaw(fields[0]) {
 			break
 		}
 	}

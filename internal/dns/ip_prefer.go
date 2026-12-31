@@ -43,11 +43,13 @@ func (h *RefactoredHandler) filterAAAAWithRoute(w dns.ResponseWriter, req *dns.M
 		return false
 	}
 
-	// prefer_a 需要确认域名存在 A 记录，这是该档位唯一的上游额外开销（缓存优先）
+	// prefer_a 需要确认域名存在 A 记录，这是该档位唯一的上游额外开销（缓存优先；
+	// 未命中时走统一流水线 resolveIPPipeline，保证补查的 A 同样经过防污染与云替换，
+	// 绝不再将未替换的原始云 IP 写入普通缓存导致后续 A 查询绕过云替换）
 	lookupDNS := ""
 	reason := "只能A：AAAA 一律置空"
 	if prefer == config.IPPreferA {
-		hasA, server := h.hasARecord(domain, d, route.cacheScope, route.clientIP)
+		hasA, server := h.hasARecordWithRoute(domain, route)
 		if !hasA {
 			return false // 无 A 记录（纯 v6 域名）：放行，照常返回上游 AAAA
 		}
@@ -87,27 +89,49 @@ func (h *RefactoredHandler) filterAAAAWithRoute(w dns.ResponseWriter, req *dns.M
 	return true
 }
 
-// hasARecord 判断域名是否存在 A 记录：先读缓存，未命中才补查一次 A
-// 补查复用分流路由（上游、解析模式、ECS），结果由缓存层缓存，后续 AAAA 查询不再重复回源
-// hasARecord 判断域名是否存在 A 记录：先读缓存，未命中才补查一次 A。
-// cacheScope 由调用方按 ECS 自动模式分区后传入（与主查询共用同一份作用域）。
+// hasARecord 兼容旧调用，委托 hasARecordWithRoute
 func (h *RefactoredHandler) hasARecord(domain string, d SplitDecision, cacheScope string, clientIP netip.Addr) (bool, string) {
-	if resp, hit, _, _ := h.cacheManager.GetScoped(cacheScope, domain, dns.TypeA); hit {
-		return hasIPv4Answer(resp), ""
+	return h.hasARecordWithRoute(domain, queryRoute{
+		scope:      cacheScope,
+		decision:   d,
+		clientIP:   clientIP,
+		cacheScope: cacheScope,
+	})
+}
+
+// hasARecordWithRoute 判断域名是否存在 A 记录：先读缓存（含共享基础作用域），
+// 未命中时走统一单飞流水线 resolveIPPipeline（包含防污染回退 + 云检测与云替换），
+// 彻底解决「先查 AAAA 触发补查 A 时把原始云 IP 写入普通缓存、后续 A 查询绕过云替换」的缺陷。
+func (h *RefactoredHandler) hasARecordWithRoute(domain string, route queryRoute) (bool, string) {
+	if s, ok := h.lookupCacheServe(route, domain, dns.TypeA); ok {
+		if m := new(dns.Msg); m.Unpack(s.Wire) == nil {
+			return hasIPv4Answer(m), ""
+		}
+	}
+	if m := h.lookupCacheMeta(route, domain, dns.TypeA); m.Hit && m.Response != nil {
+		return hasIPv4Answer(m.Response), ""
 	}
 
 	req := &dns.Msg{}
 	req.SetQuestion(dns.Fqdn(domain), dns.TypeA)
-	resp, server, err := h.proxyQueryWithCaching(applySplitECS(req, d, clientIP), h.upstreamsFor(domain, d), domain, dns.TypeA, d.DNSMode, cacheScope, d.QueryTimeout)
-	if err != nil {
+	req.RecursionDesired = true
+	res := h.resolveIPPipeline(req, domain, dns.TypeA, route)
+	if res.err != nil || res.resp == nil {
 		h.Logger.Debug("⚠️ [A/AAAA 偏好判定补查 A 失败，放行 AAAA] ", map[string]interface{}{
 			"rule":   "IP_PREFER_LOOKUP_A_FAILED",
 			"domain": domain,
-			"error":  err.Error(),
+			"error":  fmtErr(res.err),
 		})
 		return false, ""
 	}
-	return hasIPv4Answer(resp), server
+	return hasIPv4Answer(res.resp), res.server
+}
+
+func fmtErr(err error) string {
+	if err == nil {
+		return "empty response"
+	}
+	return err.Error()
 }
 
 // hasIPv4Answer 响应中是否存在 A 记录（仅成功响应才算有）

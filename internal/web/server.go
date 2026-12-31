@@ -557,6 +557,7 @@ func parseLogFilter(v url.Values) (querylog.Filter, error) {
 		SourceKind: strings.ToLower(strings.TrimSpace(v.Get("source_kind"))),
 		Via:        strings.ToLower(strings.TrimSpace(v.Get("via"))),
 		ClientISP:  strings.ToLower(strings.TrimSpace(v.Get("client_isp"))),
+		Anomaly:    strings.ToLower(strings.TrimSpace(v.Get("anomaly"))),
 	}
 	if err := validateClientFilter(f.Client); err != nil {
 		return f, err

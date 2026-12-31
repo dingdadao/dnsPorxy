@@ -93,6 +93,7 @@ type Entry struct {
 	ECS        string `json:"ecs"`       // ECS 处理说明（注入 xxx / 剥离客户端 ECS）
 	Rcode      string `json:"rcode"`
 	Answers    string `json:"answers"` // 应答记录摘要
+	Anomaly    string `json:"anomaly"` // 污染/异常标记（空 / polluted_fallback / polluted_marked / bogon / non_cn_fallback / empty_suspect）
 	ElapsedMS  int64  `json:"elapsed_ms"`
 	// BudgetMS 本次查询实际生效的「总查询超时」预算（毫秒）。
 	// 0 表示该作用域未配置总预算，统计时退回全局阈值判定超时。
@@ -153,10 +154,11 @@ type Summary struct {
 	TopDomains   []DomainStat `json:"top_domains"`
 	ByDay        []DayStat    `json:"by_day"`
 
-	// 来源维度分布（来源类型 / 接入协议 / 接入方式）与 Top 客户端来源
+	// 来源维度分布（来源类型 / 接入协议 / 接入方式）与 Top 客户端来源及异常/污染分布
 	BySourceKind []GroupStat  `json:"by_source_kind"`
 	ByProtocol   []GroupStat  `json:"by_protocol"`
 	ByVia        []GroupStat  `json:"by_via"`
+	ByAnomaly    []GroupStat  `json:"by_anomaly"`
 	TopClients   []ClientStat `json:"top_clients"`
 
 	// 超时口径：elapsed_ms >= TimeoutMS 的记录视作超时，不计入任何平均耗时，
@@ -183,6 +185,7 @@ type Filter struct {
 	SourceKind string // 来源类型 outer/inner/unknown
 	Via        string // 接入方式 proxy/direct
 	ClientISP  string // 运营商归属 telecom/unicom/cmcc/...（空为不限）
+	Anomaly    string // 异常/污染筛选（"any" 表示所有非空异常，或具体取值如 non_cn_fallback）
 	Start      int64  // Unix 秒
 	End        int64
 	Limit      int
@@ -266,6 +269,7 @@ CREATE TABLE IF NOT EXISTS query_logs (
 	ecs           TEXT NOT NULL DEFAULT '',
 	rcode         TEXT NOT NULL DEFAULT '',
 	answers       TEXT NOT NULL DEFAULT '',
+	anomaly       TEXT NOT NULL DEFAULT '',
 	elapsed_ms    INTEGER NOT NULL DEFAULT 0,
 	budget_ms     INTEGER NOT NULL DEFAULT 0
 );
@@ -277,7 +281,7 @@ CREATE INDEX IF NOT EXISTS idx_query_logs_client ON query_logs(client);
 		return fmt.Errorf("初始化解析日志表结构失败: %w", err)
 	}
 
-	// 兼容旧库：为缺失的来源维度列补列（已存在时忽略 duplicate column 错误）
+	// 兼容旧库：为缺失的来源维度与异常列补列（已存在时忽略 duplicate column 错误）
 	for _, ddl := range []string{
 		`ALTER TABLE query_logs ADD COLUMN client_isp TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE query_logs ADD COLUMN protocol TEXT NOT NULL DEFAULT ''`,
@@ -285,6 +289,7 @@ CREATE INDEX IF NOT EXISTS idx_query_logs_client ON query_logs(client);
 		`ALTER TABLE query_logs ADD COLUMN via TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE query_logs ADD COLUMN client_ip_num INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE query_logs ADD COLUMN budget_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE query_logs ADD COLUMN anomaly TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := s.db.Exec(ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("迁移解析日志表结构失败: %w", err)
@@ -292,6 +297,9 @@ CREATE INDEX IF NOT EXISTS idx_query_logs_client ON query_logs(client);
 	}
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_query_logs_ip ON query_logs(client_ip_num)`); err != nil {
 		return fmt.Errorf("初始化解析日志索引失败: %w", err)
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_query_logs_anomaly ON query_logs(anomaly)`); err != nil {
+		return fmt.Errorf("初始化解析日志异常索引失败: %w", err)
 	}
 	return nil
 }
@@ -374,7 +382,7 @@ func (s *Store) Query(f Filter) ([]Entry, int64, error) {
 		offset = 0
 	}
 
-	rows, err := s.db.Query(`SELECT id, ts, domain, qtype, client, client_isp, protocol, source_kind, via, action, list_name, dns, dns_mode, ecs, rcode, answers, elapsed_ms, budget_ms
+	rows, err := s.db.Query(`SELECT id, ts, domain, qtype, client, client_isp, protocol, source_kind, via, action, list_name, dns, dns_mode, ecs, rcode, answers, anomaly, elapsed_ms, budget_ms
 		FROM query_logs`+where+` ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`,
 		append(args, limit, offset)...)
 	if err != nil {
@@ -387,7 +395,7 @@ func (s *Store) Query(f Filter) ([]Entry, int64, error) {
 		var e Entry
 		if err := rows.Scan(&e.ID, &e.Time, &e.Domain, &e.QType, &e.Client, &e.ClientISP,
 			&e.Protocol, &e.SourceKind, &e.Via, &e.Action,
-			&e.ListName, &e.DNS, &e.DNSMode, &e.ECS, &e.Rcode, &e.Answers, &e.ElapsedMS, &e.BudgetMS); err != nil {
+			&e.ListName, &e.DNS, &e.DNSMode, &e.ECS, &e.Rcode, &e.Answers, &e.Anomaly, &e.ElapsedMS, &e.BudgetMS); err != nil {
 			return nil, 0, fmt.Errorf("读取解析日志失败: %w", err)
 		}
 		list = append(list, e)
@@ -428,6 +436,14 @@ func buildWhere(f Filter) (string, []interface{}) {
 	if f.ClientISP != "" {
 		conds = append(conds, `client_isp = ?`)
 		args = append(args, f.ClientISP)
+	}
+	if a := strings.TrimSpace(f.Anomaly); a != "" {
+		if a == "any" {
+			conds = append(conds, `anomaly <> ''`)
+		} else {
+			conds = append(conds, `anomaly = ?`)
+			args = append(args, a)
+		}
 	}
 	if c := strings.TrimSpace(f.Client); c != "" {
 		if cond, cargs, ok := clientCond(c); ok {
@@ -521,6 +537,7 @@ func (s *Store) Summary(f Filter, topN int, timeoutMS int64) (*Summary, error) {
 		BySourceKind: []GroupStat{},
 		ByProtocol:   []GroupStat{},
 		ByVia:        []GroupStat{},
+		ByAnomaly:    []GroupStat{},
 		TopClients:   []ClientStat{},
 	}
 	// 归一化阈值：不判定时取最大值，使 SQL 中的 </>= 条件自然退化为「全部计入 / 无超时」
@@ -569,6 +586,9 @@ func (s *Store) Summary(f Filter, topN int, timeoutMS int64) (*Summary, error) {
 	if sum.ByVia, err = s.groupStats("via", where, args, thr); err != nil {
 		return nil, err
 	}
+	if sum.ByAnomaly, err = s.anomalyStats(where, args, thr); err != nil {
+		return nil, err
+	}
 	if sum.TopClients, err = s.clientStats(where, args, topN, thr); err != nil {
 		return nil, err
 	}
@@ -604,6 +624,33 @@ func (s *Store) groupStats(col, where string, args []interface{}, thr int64) ([]
 		var g GroupStat
 		if err := rows.Scan(&g.Key, &g.Count, &g.AvgElapsedMS); err != nil {
 			return nil, fmt.Errorf("读取 %s 分布失败: %w", col, err)
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// anomalyStats 统计非空异常/污染标记分布（空串为正常查询，不计入异常分布）
+func (s *Store) anomalyStats(where string, args []interface{}, thr int64) ([]GroupStat, error) {
+	extraWhere := where
+	if extraWhere == "" {
+		extraWhere = " WHERE anomaly <> ''"
+	} else {
+		extraWhere += " AND anomaly <> ''"
+	}
+	rows, err := s.db.Query(`SELECT anomaly, COUNT(*), COALESCE(AVG(CASE WHEN elapsed_ms < `+sqlBudgetExpr+` THEN elapsed_ms END),0)
+		FROM query_logs`+extraWhere+` GROUP BY anomaly ORDER BY COUNT(*) DESC, anomaly ASC`,
+		append([]interface{}{thr}, args...)...)
+	if err != nil {
+		return nil, fmt.Errorf("统计异常分布失败: %w", err)
+	}
+	defer rows.Close()
+
+	out := []GroupStat{}
+	for rows.Next() {
+		var g GroupStat
+		if err := rows.Scan(&g.Key, &g.Count, &g.AvgElapsedMS); err != nil {
+			return nil, fmt.Errorf("读取异常分布失败: %w", err)
 		}
 		out = append(out, g)
 	}
@@ -874,8 +921,8 @@ func (s *Store) insertBatch(batch []Entry) error {
 	if err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`INSERT INTO query_logs(ts, domain, qtype, client, client_isp, protocol, source_kind, via, client_ip_num, action, list_name, dns, dns_mode, ecs, rcode, answers, elapsed_ms, budget_ms)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO query_logs(ts, domain, qtype, client, client_isp, protocol, source_kind, via, client_ip_num, action, list_name, dns, dns_mode, ecs, rcode, answers, anomaly, elapsed_ms, budget_ms)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -885,7 +932,7 @@ func (s *Store) insertBatch(batch []Entry) error {
 	for _, e := range batch {
 		if _, err := stmt.Exec(e.Time, e.Domain, e.QType, e.Client, e.ClientISP,
 			e.Protocol, e.SourceKind, e.Via, clientIPNum(e.Client), e.Action,
-			e.ListName, e.DNS, e.DNSMode, e.ECS, e.Rcode, e.Answers, e.ElapsedMS, e.BudgetMS); err != nil {
+			e.ListName, e.DNS, e.DNSMode, e.ECS, e.Rcode, e.Answers, e.Anomaly, e.ElapsedMS, e.BudgetMS); err != nil {
 			tx.Rollback()
 			return err
 		}

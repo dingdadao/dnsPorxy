@@ -17,34 +17,33 @@ import (
 	"github.com/miekg/dns"
 )
 
-// SafeNetSet 线程安全的网络段集合
+// SafeNetSet 线程安全的网络段集合（底层采用无锁 Binary Trie，O(32)/O(128) 匹配）
 type SafeNetSet struct {
 	mu      sync.RWMutex
 	prefixs []netip.Prefix
+	trie    *PrefixTrie
 }
 
 // NewSafeNetSet 创建新的SafeNetSet
 func NewSafeNetSet() *SafeNetSet {
-	return &SafeNetSet{}
+	return &SafeNetSet{trie: NewPrefixTrie()}
 }
 
-// Contains 检查IP是否在网段中
+// Contains 检查IP是否在网段中（无锁 Trie 查询）
 func (s *SafeNetSet) Contains(ip netip.Addr) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, p := range s.prefixs {
-		if p.Contains(ip) {
-			return true
-		}
+	if s == nil || s.trie == nil {
+		return false
 	}
-	return false
+	return s.trie.Contains(ip)
 }
 
-// LoadPrefixes 加载网段前缀
+// LoadPrefixes 加载网段前缀并原子替换 Trie 快照
 func (s *SafeNetSet) LoadPrefixes(prefixes []netip.Prefix) {
+	cp := append([]netip.Prefix(nil), prefixes...)
+	s.trie.Load(cp)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.prefixs = append([]netip.Prefix{}, prefixes...)
+	s.prefixs = cp
+	s.mu.Unlock()
 }
 
 // List 获取所有前缀列表
@@ -69,6 +68,9 @@ type CloudDetector struct {
 	awsReplaceDomain string
 	// replaceDomains 全部替换域名集合（全局 + 各分组覆写），用于跳过替换域名自身的云检测
 	replaceDomains map[string]struct{}
+	// awsServices 允许匹配的 AWS 服务集合（默认仅 CLOUDFRONT，含 "*" 表示匹配全部服务）
+	awsServices map[string]struct{}
+	awsMatchAll bool
 
 	mu sync.RWMutex
 }
@@ -97,7 +99,44 @@ func NewCloudDetector(logger *utils.EnhancedLogger, metrics interface{}) *CloudD
 		cloudflareV6: NewSafeNetSet(),
 		awsV4:        NewSafeNetSet(),
 		awsV6:        NewSafeNetSet(),
+		awsServices:  map[string]struct{}{"CLOUDFRONT": {}},
 	}
+}
+
+// SetAWSServices 设置 AWS 网段检测的服务白名单（默认 ["CLOUDFRONT"]，包含 "*" 则匹配全部服务）
+func (cd *CloudDetector) SetAWSServices(services []string) {
+	set := make(map[string]struct{}, len(services))
+	matchAll := false
+	for _, s := range services {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if s == "" {
+			continue
+		}
+		if s == "*" || s == "ALL" {
+			matchAll = true
+		}
+		set[s] = struct{}{}
+	}
+	if len(set) == 0 && !matchAll {
+		set["CLOUDFRONT"] = struct{}{}
+	}
+	cd.mu.Lock()
+	cd.awsServices = set
+	cd.awsMatchAll = matchAll
+	cd.mu.Unlock()
+}
+
+func (cd *CloudDetector) allowAWSService(service string) bool {
+	s := strings.ToUpper(strings.TrimSpace(service))
+	if s == "" {
+		// 兼容未携带 service 字段的精简测试数据或手工前缀文件
+		return true
+	}
+	cd.mu.RLock()
+	matchAll := cd.awsMatchAll
+	_, ok := cd.awsServices[s]
+	cd.mu.RUnlock()
+	return matchAll || ok
 }
 
 // LoadNetworkRanges 加载云服务网段
@@ -551,14 +590,16 @@ func (cd *CloudDetector) parseNetworkList(data []byte) ([]netip.Prefix, error) {
 	return prefixes, nil
 }
 
-// parseAWSJSON 解析AWS IP范围JSON
+// parseAWSJSON 解析AWS IP范围JSON（按 awsServices 过滤，默认仅 CLOUDFRONT，避免误伤 EC2/S3）
 func (cd *CloudDetector) parseAWSJSON(data []byte) ([]netip.Prefix, []netip.Prefix, error) {
 	var awsData struct {
 		Prefixes []struct {
 			IPPrefix string `json:"ip_prefix"`
+			Service  string `json:"service"`
 		} `json:"prefixes"`
 		IPv6Prefixes []struct {
 			IPv6Prefix string `json:"ipv6_prefix"`
+			Service    string `json:"service"`
 		} `json:"ipv6_prefixes"`
 	}
 
@@ -573,6 +614,9 @@ func (cd *CloudDetector) parseAWSJSON(data []byte) ([]netip.Prefix, []netip.Pref
 
 	// 解析IPv4前缀
 	for _, p := range awsData.Prefixes {
+		if !cd.allowAWSService(p.Service) {
+			continue
+		}
 		if prefix, err := netip.ParsePrefix(p.IPPrefix); err == nil {
 			ipv4Prefixes = append(ipv4Prefixes, prefix)
 		} else {
@@ -585,6 +629,9 @@ func (cd *CloudDetector) parseAWSJSON(data []byte) ([]netip.Prefix, []netip.Pref
 
 	// 解析IPv6前缀
 	for _, p := range awsData.IPv6Prefixes {
+		if !cd.allowAWSService(p.Service) {
+			continue
+		}
 		if prefix, err := netip.ParsePrefix(p.IPv6Prefix); err == nil {
 			ipv6Prefixes = append(ipv6Prefixes, prefix)
 		} else {

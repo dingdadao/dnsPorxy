@@ -26,10 +26,10 @@ type DoTConnPool struct {
 	stopOnce sync.Once
 	stopCh   chan struct{}
 
-	// resolver 用于解析 DoT 服务器主机名。
-	// 默认 nil 时走系统 /etc/resolv.conf；DNS 服务器自身解析上游不应依赖系统 DNS，
-	// 通过 SetBootstrapResolver 注入配置里的 UDP 上游作为 bootstrap。
-	resolver *net.Resolver
+	// resolver 用于解析 DoT 服务器主机名（旧接口保留兼容）；bootstrap 与 proxyPool 优先。
+	resolver  *net.Resolver
+	bootstrap *BootstrapResolver
+	proxyPool *ProxyPool
 
 	// 监控指标
 	metrics struct {
@@ -72,6 +72,32 @@ func NewDoTConnPool() *DoTConnPool {
 	go pool.healthCheckRoutine()
 
 	return pool
+}
+
+// SetBootstrap 注入统一 BootstrapResolver（支持静态 host=ip 映射与纯 IP bootstrap DNS 轮询）
+func (p *DoTConnPool) SetBootstrap(b *BootstrapResolver) {
+	p.mu.Lock()
+	p.bootstrap = b
+	p.mu.Unlock()
+}
+
+// SetProxyPool 注入上游出站代理池，供带 @proxy 标记的 DoT 上游隧道拨号
+func (p *DoTConnPool) SetProxyPool(pp *ProxyPool) {
+	p.mu.Lock()
+	p.proxyPool = pp
+	p.mu.Unlock()
+}
+
+func (p *DoTConnPool) proxyPoolHelper() *ProxyPool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.proxyPool
+}
+
+func (p *DoTConnPool) bootstrapHelper() *BootstrapResolver {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.bootstrap
 }
 
 // SetBootstrapResolver 用配置里的 UDP 上游作为 bootstrap DNS 解析 DoT 服务器主机名。
@@ -208,29 +234,52 @@ func (p *DoTConnPool) dialAndHandshake(ctx context.Context, server string) (*DoT
 	// bootstrap 解析失败时回退到系统 resolver，保证 tls:// 上游不被单点拖死）
 	// 归一化为 host:port：tls://dns.google → dns.google:853（缺端口时 dial 会报 missing port）
 	serverAddr := config.UpstreamDialAddr(server)
+	_, useProxy := config.SplitUpstreamProxy(server)
 	resolver := p.bootstrapResolver()
-	log.Printf("[DoT连接池] 开始连接TCP: %s", serverAddr)
+	bootstrap := p.bootstrapHelper()
+	pp := p.proxyPoolHelper()
+	log.Printf("[DoT连接池] 开始连接TCP: %s (proxy=%v)", serverAddr, useProxy)
 	var tcpConn net.Conn
 	var err error
-	// 优先 IPv4：实测部分 DoT 上游（如阿里）IPv6 链路空闲断开更频繁（broken pipe），
-	// IPv4 更稳定；IPv4 失败时回退 IPv6，避免 IPv6-only 上游连不上。
-	// 网络族顺序：tcp4 → tcp6 → tcp（系统默认）
-	dialNetworks := []string{"tcp4", "tcp6"}
-	for _, network := range dialNetworks {
-		dialer := &net.Dialer{Timeout: 5 * time.Second}
-		if resolver != nil {
-			dialer.Resolver = resolver
+	if useProxy && pp != nil && pp.Enabled() {
+		tcpConn, err = pp.DialContext(ctx, "tcp", serverAddr)
+		if err != nil && !pp.FallbackDirect() {
+			log.Printf("[DoT连接池] 代理拨号失败且禁止降级直连: %s, 错误: %v", serverAddr, err)
+			return nil, fmt.Errorf("failed to dial DoT via proxy: %w", err)
 		}
-		tcpConn, err = dialer.DialContext(ctx, network, serverAddr)
-		if err == nil {
-			break
-		}
-		log.Printf("[DoT连接池] TCP连接失败(%s): %s, 错误: %v", network, serverAddr, err)
 	}
-	// 前两轮都失败且系统解析可用时，最后再按系统默认网络试一次
-	if err != nil && resolver != nil {
-		dialer := &net.Dialer{Timeout: 5 * time.Second}
-		tcpConn, err = dialer.DialContext(ctx, "tcp", serverAddr)
+	if tcpConn == nil {
+		if bootstrap != nil {
+			dialFn := bootstrap.DialContext(5 * time.Second)
+			for _, network := range []string{"tcp4", "tcp6"} {
+				tcpConn, err = dialFn(ctx, network, serverAddr)
+				if err == nil {
+					break
+				}
+				log.Printf("[DoT连接池] TCP连接失败(%s): %s, 错误: %v", network, serverAddr, err)
+			}
+		} else {
+			// 优先 IPv4：实测部分 DoT 上游（如阿里）IPv6 链路空闲断开更频繁（broken pipe），
+			// IPv4 更稳定；IPv4 失败时回退 IPv6，避免 IPv6-only 上游连不上。
+			// 网络族顺序：tcp4 → tcp6 → tcp（系统默认）
+			dialNetworks := []string{"tcp4", "tcp6"}
+			for _, network := range dialNetworks {
+				dialer := &net.Dialer{Timeout: 5 * time.Second}
+				if resolver != nil {
+					dialer.Resolver = resolver
+				}
+				tcpConn, err = dialer.DialContext(ctx, network, serverAddr)
+				if err == nil {
+					break
+				}
+				log.Printf("[DoT连接池] TCP连接失败(%s): %s, 错误: %v", network, serverAddr, err)
+			}
+			// 前两轮都失败且系统解析可用时，最后再按系统默认网络试一次
+			if err != nil && resolver != nil {
+				dialer := &net.Dialer{Timeout: 5 * time.Second}
+				tcpConn, err = dialer.DialContext(ctx, "tcp", serverAddr)
+			}
+		}
 	}
 	if err != nil {
 		log.Printf("[DoT连接池] TCP连接失败: %s, 错误: %v", serverAddr, err)
@@ -493,7 +542,13 @@ func (p *DoTConnPool) healthCheckRoutine() {
 			}
 			for _, conn := range toProbe {
 				if probeDoTConn(conn) {
-					p.PutConn(conn)
+					// 探活通过后必须重新放回池中（之前已摘离切片，直接 PutConn 会导致连接泄漏）
+					p.mu.Lock()
+					conn.inUse = false
+					conn.lastUsed = time.Now()
+					p.conns[conn.server] = append(p.conns[conn.server], conn)
+					p.trimServerIdleLocked(conn.server, maxDoTConnsPerServer)
+					p.mu.Unlock()
 				} else {
 					p.mu.Lock()
 					p.metrics.TotalConnsClosed++
@@ -1040,9 +1095,11 @@ func (p *TCPConnPool) GetMetrics() map[string]interface{} {
 // DoHConnPool DoH连接池：HTTP/2 原生多路复用，每个上游复用单个 *http.Client/*http.Transport，
 // 避免并发淘汰误关正在使用的连接与无谓断开空闲连接。
 type DoHConnPool struct {
-	mu      sync.RWMutex
-	clients map[string]*http.Client
-	timeout time.Duration
+	mu        sync.RWMutex
+	clients   map[string]*http.Client
+	timeout   time.Duration
+	bootstrap *BootstrapResolver
+	proxyPool *ProxyPool
 
 	// 监控指标
 	metrics struct {
@@ -1057,6 +1114,30 @@ func NewDoHConnPool() *DoHConnPool {
 	return &DoHConnPool{
 		clients: make(map[string]*http.Client),
 		timeout: 90 * time.Second,
+	}
+}
+
+// SetProxyPool 注入上游出站代理池（变更时清理旧代理客户端连接）
+func (p *DoHConnPool) SetProxyPool(pp *ProxyPool) {
+	p.mu.Lock()
+	p.proxyPool = pp
+	old := p.clients
+	p.clients = make(map[string]*http.Client)
+	p.mu.Unlock()
+	for _, c := range old {
+		c.CloseIdleConnections()
+	}
+}
+
+// SetBootstrap 注入独立 BootstrapResolver（变更时关闭旧空闲客户端以使用新解析器）
+func (p *DoHConnPool) SetBootstrap(b *BootstrapResolver) {
+	p.mu.Lock()
+	p.bootstrap = b
+	old := p.clients
+	p.clients = make(map[string]*http.Client)
+	p.mu.Unlock()
+	for _, c := range old {
+		c.CloseIdleConnections()
 	}
 }
 
@@ -1079,15 +1160,39 @@ func (p *DoHConnPool) GetClient(server string) *http.Client {
 		return client
 	}
 
+	tr := &http.Transport{
+		MaxIdleConns:        200,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		DisableCompression:  true,
+		ForceAttemptHTTP2:   true,
+	}
+	_, useProxy := config.SplitUpstreamProxy(server)
+	directDial := (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	if p.bootstrap != nil {
+		directDial = p.bootstrap.DialContext(5 * time.Second)
+	}
+	if useProxy && p.proxyPool != nil {
+		pp := p.proxyPool
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if pp.Enabled() {
+				conn, err := pp.DialContext(ctx, network, addr)
+				if err == nil {
+					return conn, nil
+				}
+				if !pp.FallbackDirect() {
+					return nil, err
+				}
+			}
+			return directDial(ctx, network, addr)
+		}
+	} else {
+		tr.DialContext = directDial
+	}
 	client = &http.Client{
-		Timeout: p.timeout,
-		Transport: &http.Transport{
-			MaxIdleConns:        200,
-			MaxIdleConnsPerHost: 20,
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
-			DisableCompression:  true,
-		},
+		Timeout:   p.timeout,
+		Transport: tr,
 	}
 	p.clients[server] = client
 	p.metrics.TotalClientsCreated++

@@ -19,12 +19,24 @@ const maxLoggedTextLen = 400
 
 // recordQuery 记录一条解析日志并补齐来源维度（未启用或未初始化时直接跳过）
 func (h *RefactoredHandler) recordQuery(w dns.ResponseWriter, e querylog.Entry) {
+	tier := "msg"
+	if e.Action != querylog.ActionCache {
+		tier = ""
+	}
+	h.recordQueryWithTier(w, e, tier)
+}
+
+// recordQueryWithTier 记录解析日志并按精确缓存分层上报指标（cacheTier: wire|cloud|stale|msg）
+func (h *RefactoredHandler) recordQueryWithTier(w dns.ResponseWriter, e querylog.Entry, cacheTier string) {
 	proto := protocolOf(w)
 	metrics.Default.IncQuery(proto, e.Action, e.Rcode)
 	switch e.Action {
 	case querylog.ActionCache:
-		metrics.Default.IncCacheHit("msg")
-	case querylog.ActionUpstream, querylog.ActionSplit:
+		if cacheTier == "" {
+			cacheTier = "msg"
+		}
+		metrics.Default.IncCacheHit(cacheTier)
+	case querylog.ActionUpstream, querylog.ActionSplit, querylog.ActionCloud:
 		metrics.Default.IncCacheMiss()
 	}
 	if h.queryLog == nil || !h.queryLog.Enabled() {

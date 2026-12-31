@@ -153,12 +153,12 @@ func (ch *CloudHandler) apiClientFor(url string, count int) *ReplaceAPIClient {
 func (ch *CloudHandler) WarmReplaceAPIs(cfg *config.Config) {
 	targets := []ReplaceConfig{{CFAPI: cfg.ReplaceCFAPI, APICount: cfg.ReplaceAPICount}}
 	for _, g := range cfg.ISPGroups {
-		if g.CloudReplace.Override {
+		if g.CloudReplace.IsOverride() {
 			targets = append(targets, ReplaceConfig{CFAPI: g.CloudReplace.CFAPI, APICount: g.CloudReplace.APICount})
 		}
 	}
 	for _, g := range cfg.CustomGroups {
-		if g.CloudReplace.Override {
+		if g.CloudReplace.IsOverride() {
 			targets = append(targets, ReplaceConfig{CFAPI: g.CloudReplace.CFAPI, APICount: g.CloudReplace.APICount})
 		}
 	}
@@ -179,6 +179,37 @@ func (ch *CloudHandler) WarmReplaceAPIs(cfg *config.Config) {
 	ch.apiMu.Unlock()
 }
 
+// APIVersionFor 返回当前替换目标对应的接口客户端键与版本号（非接口模式返回 "", 0）
+func (ch *CloudHandler) APIVersionFor(rc ReplaceConfig, cloudType int) (string, uint64) {
+	if ch == nil || CloudType(cloudType) != CloudTypeCloudflare || rc.CFAPI == "" {
+		return "", 0
+	}
+	key := replaceAPIKey(rc.CFAPI, rc.APICount)
+	ch.apiMu.RLock()
+	c := ch.apiClients[key]
+	ch.apiMu.RUnlock()
+	if c == nil {
+		return key, 0
+	}
+	return key, c.Version()
+}
+
+// IsAPIVersionCurrent 检查云缓存条目绑定的接口版本是否仍为最新（空 key 恒有效）。
+// 当替换接口刷新出新优选 IP 后，版本号递增，旧云缓存会立即失效重建而非粘滞到 ReplaceCacheTime。
+func (ch *CloudHandler) IsAPIVersionCurrent(apiKey string, ver uint64) bool {
+	if ch == nil || apiKey == "" || ver == 0 {
+		return true
+	}
+	ch.apiMu.RLock()
+	c := ch.apiClients[apiKey]
+	ch.apiMu.RUnlock()
+	if c == nil {
+		return false
+	}
+	cur := c.Version()
+	return cur == 0 || cur == ver
+}
+
 // NewCloudHandler 创建新的云服务处理器
 func NewCloudHandler(config *config.Config, logger *utils.EnhancedLogger, cacheManager *CacheManager, cloudDetector *CloudDetector, proxyQuery func(*dns.Msg, []string) (*dns.Msg, error), respond func(dns.ResponseWriter, *dns.Msg, *dns.Msg)) *CloudHandler {
 	ch := &CloudHandler{
@@ -193,15 +224,23 @@ func NewCloudHandler(config *config.Config, logger *utils.EnhancedLogger, cacheM
 	return ch
 }
 
-// HandleCloudReplacement 处理云IP替换
-// 保持上游原始响应结构（CNAME链、owner、TTL均不变），仅将A/AAAA记录的IP值替换为替换域名的IP；
-// 云检测已在processQuery完成，此处不再重复检测；
-// 替换不可用（替换域名解析失败/无可用IP）时降级返回上游原始应答，不整条请求失败
-// ipPrefer 为生效的 A/AAAA 偏好档位：prefer_aaaa 时 AAAA 不再被置空，降级返回上游真实 AAAA
-// rc 为本次生效的云替换目标（全局或分组覆写）
-// ctx 携带客户端线路标识与本次分流决策：决定替换域名这一跳的 ECS 语义与缓存隔离
-// 返回值是实际写给客户端的响应（供解析日志记录结果），失败时为 nil
-func (ch *CloudHandler) HandleCloudReplacement(w dns.ResponseWriter, req *dns.Msg, domain string, qtype uint16, cloudType int, originalResp *dns.Msg, ipPrefer string, rc ReplaceConfig, ctx ReplaceContext) (*dns.Msg, error) {
+// CloudReplacementResult 云 IP 替换构建结果，供统一流水线原子写缓存与响应出口使用
+type CloudReplacementResult struct {
+	Response    *dns.Msg
+	CacheTTL    time.Duration
+	CacheCloud  bool   // true=写入云缓存（支持 wire 快路径与 API 版本校验）
+	IsFallback  bool   // true=替换不可用，降级返回上游原始应答
+	IsAAAAEmpty bool   // true=AAAA 无 IPv6 替换返回空 NODATA
+	APIKey      string // 接口来源键（用于缓存版本联动失效）
+	APIVersion  uint64 // 接口来源版本号
+	Reason      string // 降级或空响应原因
+}
+
+// BuildCloudReplacement 纯构建云替换响应（不写响应、不写缓存），供统一单飞流水线与 HandleCloudReplacement 复用。
+//   - AAAA 无 IPv6 替换时（非 prefer_aaaa）：返回空 NODATA 并标记 CacheCloud=true，防止二次查 AAAA 穿透缓存泄露真实云 AAAA；
+//   - 替换成功时对齐 A/AAAA 记录 TTL 与 ReplaceCacheTime，防止短上游 TTL + 长 ReplaceCacheTime 导致长期返回 TTL=0；
+//   - 替换失败时降级返回上游原始应答（不让整条请求 SERVFAIL）。
+func (ch *CloudHandler) BuildCloudReplacement(req *dns.Msg, domain string, qtype uint16, cloudType int, originalResp *dns.Msg, ipPrefer string, rc ReplaceConfig, ctx ReplaceContext) (CloudReplacementResult, error) {
 	var cloudTypeName string
 	switch CloudType(cloudType) {
 	case CloudTypeCloudflare:
@@ -209,12 +248,7 @@ func (ch *CloudHandler) HandleCloudReplacement(w dns.ResponseWriter, req *dns.Ms
 	case CloudTypeAWS:
 		cloudTypeName = "AWS"
 	default:
-		ch.logger.Warn("⚠️ 未知云服务类型", map[string]interface{}{
-			"cloud_type": cloudType,
-			"domain":     domain,
-		})
-		ch.sendErrorResponse(w, req, dns.RcodeServerFailure)
-		return nil, fmt.Errorf("unknown cloud type %d", cloudType)
+		return CloudReplacementResult{}, fmt.Errorf("unknown cloud type %d", cloudType)
 	}
 
 	ch.logger.Debug("开始云IP替换查询", map[string]interface{}{
@@ -222,66 +256,114 @@ func (ch *CloudHandler) HandleCloudReplacement(w dns.ResponseWriter, req *dns.Ms
 		"cloud_type":      cloudTypeName,
 	})
 
-	// 查询替换域名IP（含缓存与CNAME链解析）
-	v4, v6, err := ch.ResolveReplaceIPs(req.Id, domain, qtype, cloudType, rc, req, ctx)
-	if err != nil {
-		return ch.respondFallback(w, req, domain, qtype, originalResp, "替换域名查询失败: "+err.Error())
+	cacheTTL := ch.getConfig().ReplaceCacheTime
+	if cacheTTL <= 0 {
+		cacheTTL = ch.getConfig().Cache.TTL
 	}
 
-	// AAAA查询无IPv6替换：默认返回空answer让客户端降级到A查询；
-	// 优先AAAA档位下不置空，降级返回上游真实AAAA（IPv6 客户端不被静默丢弃）
+	// 查询替换域名 IP 或接口 IP
+	v4, v6, err := ch.ResolveReplaceIPs(req.Id, domain, qtype, cloudType, rc, req, ctx)
+	if err != nil {
+		return CloudReplacementResult{
+			Response:   originalResp,
+			IsFallback: true,
+			Reason:     "替换域名查询失败: " + err.Error(),
+		}, nil
+	}
+
+	// AAAA 查询无 IPv6 替换：默认返回空 NODATA（并写入缓存避免二次泄露真实云 AAAA）；
+	// prefer_aaaa 档位降级返回上游真实 AAAA
 	if qtype == dns.TypeAAAA && len(v6) == 0 {
 		if ipPrefer == config.IPPreferAAAA {
-			return ch.respondFallback(w, req, domain, qtype, originalResp, "优先AAAA：无IPv6替换，返回上游真实AAAA")
+			return CloudReplacementResult{
+				Response:   originalResp,
+				IsFallback: true,
+				Reason:     "优先AAAA：无IPv6替换，返回上游真实AAAA",
+			}, nil
 		}
-		ch.logger.Debug("🔄 AAAA查询无结果，返回空响应让客户端降级到A查询", map[string]interface{}{
-			"domain": domain,
-		})
 		resp := &dns.Msg{}
 		resp.SetReply(req)
 		resp.RecursionAvailable = true
 		resp.Authoritative = false
-		ch.respond(w, req, resp)
-		ch.logger.Info("✅ [DNS查询完成-AAAA无结果降级] ", map[string]interface{}{
-			"domain":      domain,
-			"qtype":       dns.TypeToString[qtype],
-			"client_addr": w.RemoteAddr().String(),
-			"source":      "aaaa_fallback",
-			"result":      "success",
-		})
-		return resp, nil
+		return CloudReplacementResult{
+			Response:    resp,
+			CacheTTL:    cacheTTL,
+			CacheCloud:  true,
+			IsAAAAEmpty: true,
+			Reason:      "AAAA无IPv6替换，返回空NODATA降级到A",
+		}, nil
 	}
 
-	// A查询无IPv4替换：降级返回上游原始应答
 	if qtype == dns.TypeA && len(v4) == 0 {
-		return ch.respondFallback(w, req, domain, qtype, originalResp, "替换域名无有效IPv4记录")
+		return CloudReplacementResult{
+			Response:   originalResp,
+			IsFallback: true,
+			Reason:     "替换域名无有效IPv4记录",
+		}, nil
 	}
 
-	// 基于上游原始响应构建替换响应
 	finalResp := buildCloudResponse(originalResp, qtype, v4, v6)
 	if finalResp == nil {
-		return ch.respondFallback(w, req, domain, qtype, originalResp, "构建云替换响应失败")
+		return CloudReplacementResult{
+			Response:   originalResp,
+			IsFallback: true,
+			Reason:     "构建云替换响应失败",
+		}, nil
 	}
 
-	// 缓存云替换响应（使用替换缓存时间，按客户端线路 scope 隔离）
-	if ch.getConfig().ReplaceCacheTime > 0 {
-		ch.cacheManager.SetCloudResponseScoped(ctx.Scope, domain, qtype, finalResp, cloudType, ch.getConfig().ReplaceCacheTime)
-	} else {
-		ch.cacheManager.SetCloudResponseScoped(ctx.Scope, domain, qtype, finalResp, cloudType)
+	// 对齐云替换响应 TTL：若缓存时长超过原始 RR TTL，将 A/AAAA TTL 补齐到 cacheTTL，
+	// 避免 300s 后缓存仍在 1800s ReplaceCacheTime 内却持续向客户端返回 TTL=0
+	alignCloudResponseTTL(finalResp, cacheTTL)
+
+	apiKey, apiVer := ch.APIVersionFor(rc, cloudType)
+	return CloudReplacementResult{
+		Response:   finalResp,
+		CacheTTL:   cacheTTL,
+		CacheCloud: true,
+		APIKey:     apiKey,
+		APIVersion: apiVer,
+	}, nil
+}
+
+// alignCloudResponseTTL 把云替换响应中过短的 RR TTL 对齐到 cacheTTL（不降低原本更长的 TTL，跳过 OPT）
+func alignCloudResponseTTL(resp *dns.Msg, cacheTTL time.Duration) {
+	if resp == nil || cacheTTL <= 0 {
+		return
 	}
+	targetSec := uint32(cacheTTL / time.Second)
+	if targetSec == 0 {
+		return
+	}
+	for _, rr := range resp.Answer {
+		h := rr.Header()
+		if h.Rrtype == dns.TypeOPT {
+			continue
+		}
+		if h.Ttl < targetSec {
+			h.Ttl = targetSec
+		}
+	}
+}
 
-	ch.logger.Info("✅ [DNS查询完成-云域名替换] ", map[string]interface{}{
-		"domain":       domain,
-		"qtype":        dns.TypeToString[qtype],
-		"client_addr":  w.RemoteAddr().String(),
-		"source":       "cloud_replacement",
-		"cloud_type":   cloudTypeName,
-		"answer_count": len(finalResp.Answer),
-		"result":       "success",
-	})
-
-	ch.respond(w, req, finalResp)
-	return finalResp, nil
+// HandleCloudReplacement 处理云IP替换（兼容单测与直接调用：构建 + 写缓存 + 写响应）
+func (ch *CloudHandler) HandleCloudReplacement(w dns.ResponseWriter, req *dns.Msg, domain string, qtype uint16, cloudType int, originalResp *dns.Msg, ipPrefer string, rc ReplaceConfig, ctx ReplaceContext) (*dns.Msg, error) {
+	res, err := ch.BuildCloudReplacement(req, domain, qtype, cloudType, originalResp, ipPrefer, rc, ctx)
+	if err != nil {
+		ch.logger.Warn("⚠️ 未知云服务类型", map[string]interface{}{
+			"cloud_type": cloudType,
+			"domain":     domain,
+		})
+		ch.sendErrorResponse(w, req, dns.RcodeServerFailure)
+		return nil, err
+	}
+	if res.IsFallback {
+		return ch.respondFallback(w, req, domain, qtype, res.Response, res.Reason)
+	}
+	if res.CacheCloud && res.Response != nil && ch.cacheManager != nil {
+		ch.cacheManager.SetCloudResponseWithMetaScoped(ctx.Scope, domain, qtype, res.Response, cloudType, res.CacheTTL, res.APIKey, res.APIVersion)
+	}
+	ch.respond(w, req, res.Response)
+	return res.Response, nil
 }
 
 // respondFallback 替换不可用时的降级出口：返回上游原始应答（真实云 IP），避免整条请求 SERVFAIL

@@ -46,8 +46,15 @@ type ConfigJSON struct {
 	LogFormat             string          `json:"log_format"`
 	Cache                 CacheJSON       `json:"cache"`
 	QueryLog              QueryLogJSON    `json:"query_log"`
-	EnableCloudflareCheck bool            `json:"enable_cloudflare_check"`
-	EnableAWSCheck        bool            `json:"enable_aws_check"`
+	EnableCloudflareCheck bool              `json:"enable_cloudflare_check"`
+	EnableAWSCheck        bool              `json:"enable_aws_check"`
+	AWSServices           stringOrList      `json:"aws_services,omitempty"`
+	BootstrapDNS          stringOrList      `json:"bootstrap_dns,omitempty"`
+	CleanDNS              stringOrList      `json:"clean_dns,omitempty"`
+	UpstreamProxies       stringOrList      `json:"upstream_proxies,omitempty"`
+	CleanDNSUseProxy      bool              `json:"clean_dns_use_proxy"`
+	ProxyFallbackDirect   bool              `json:"proxy_fallback_direct"`
+	AntiPollution         AntiPollutionJSON `json:"anti_pollution"`
 
 	EnableDot         bool              `json:"enable_dot"`
 	DotAddr           string            `json:"dot_addr"`
@@ -82,6 +89,11 @@ type ConfigJSON struct {
 	hasQueryLogEnabled bool
 	hasSourceEnabled   bool
 	hasMemoryBudgetMB  bool
+	hasCacheOptimistic bool
+	hasAntiPollution       bool
+	hasAWSServices         bool
+	hasCleanDNSUseProxy    bool
+	hasProxyFallbackDirect bool
 
 	// 以下为旧版（两组硬编码分流列表）字段，仅用于导入兼容。
 	// 读取时若 split_lists 为空则据此合成迁移；写入时不再输出。
@@ -126,41 +138,48 @@ func oneOrNil(s string) []string {
 
 // SplitListJSON 域名分流列表的 JSON 表示
 type SplitListJSON struct {
-	Name             string        `json:"name"`
-	Enabled          bool          `json:"enabled"`
-	Invert           bool          `json:"invert"`
-	DNS              stringOrList  `json:"dns"`
-	DNSMode          string        `json:"dns_mode"`
-	QueryTimeout     string        `json:"query_timeout"`
-	DomainFile       string        `json:"domain_file"`
-	DomainURL        string        `json:"domain_url"`
-	Refresh          string        `json:"refresh"`
-	EnableCloudCheck bool          `json:"enable_cloud_check"`
-	ECS              ECSPolicyJSON `json:"ecs"`
-	IPPrefer         string        `json:"ip_prefer"`
+	Name               string        `json:"name"`
+	Enabled            bool          `json:"enabled"`
+	Invert             bool          `json:"invert"`
+	DNS                stringOrList  `json:"dns"`
+	DNSMode            string        `json:"dns_mode"`
+	QueryTimeout       string        `json:"query_timeout"`
+	DomainFile         string        `json:"domain_file"`
+	DomainURL          string        `json:"domain_url"`
+	Refresh            string        `json:"refresh"`
+	EnableCloudCheck   bool          `json:"enable_cloud_check"`
+	ECS                ECSPolicyJSON `json:"ecs"`
+	IPPrefer           string        `json:"ip_prefer"`
+	DisableBackupDNS   bool          `json:"disable_backup_dns,omitempty"`
+	FallbackNonCN      bool          `json:"fallback_non_cn,omitempty"`
+	SkipPollutionCheck bool          `json:"skip_pollution_check,omitempty"`
 }
 
 // CloudReplacePolicyJSON 分组云替换线路策略的 JSON 表示
-// override 为 false 时本组完全跟随全局（cf_domain/aws_domain/cf_api 忽略）
+// override 为 false 且 mode 为空时本组完全跟随全局；mode=="disable" 时本组禁用云替换
 type CloudReplacePolicyJSON struct {
 	Override  bool   `json:"override"`
+	Mode      string `json:"mode,omitempty"`
 	CFDomain  string `json:"cf_domain"`
 	AWSDomain string `json:"aws_domain"`
 	CFAPI     string `json:"cf_api"`
 	APICount  int    `json:"api_count"`
 }
 
-// ISPGroupJSON 运营商固定分组的 JSON 表示
+// ISPGroupJSON 运营商/来源固定分组的 JSON 表示
 type ISPGroupJSON struct {
-	ISP          string                 `json:"isp"`
-	Enabled      bool                   `json:"enabled"`
-	SplitRefs    stringOrList           `json:"split_refs"`
-	FallbackDNS  stringOrList           `json:"fallback_dns"`
-	DNSMode      string                 `json:"dns_mode"`
-	QueryTimeout string                 `json:"query_timeout"`
-	IPPrefer     string                 `json:"ip_prefer"`
-	ECS          ECSPolicyJSON          `json:"ecs"`
-	CloudReplace CloudReplacePolicyJSON `json:"cloud_replace"`
+	ISP                string                 `json:"isp"`
+	Enabled            bool                   `json:"enabled"`
+	SplitRefs          stringOrList           `json:"split_refs"`
+	FallbackDNS        stringOrList           `json:"fallback_dns"`
+	DNSMode            string                 `json:"dns_mode"`
+	QueryTimeout       string                 `json:"query_timeout"`
+	IPPrefer           string                 `json:"ip_prefer"`
+	ECS                ECSPolicyJSON          `json:"ecs"`
+	CloudReplace       CloudReplacePolicyJSON `json:"cloud_replace"`
+	DisableBackupDNS   bool                   `json:"disable_backup_dns,omitempty"`
+	FallbackNonCN      bool                   `json:"fallback_non_cn,omitempty"`
+	SkipPollutionCheck bool                   `json:"skip_pollution_check,omitempty"`
 
 	// 以下为旧版字段，仅用于导入迁移（旧 dns → fallback_dns；旧 split_refs 直接沿用）。
 	// 写回时不再输出。
@@ -169,17 +188,20 @@ type ISPGroupJSON struct {
 
 // CustomGroupJSON 自定义分组的 JSON 表示
 type CustomGroupJSON struct {
-	Name         string                 `json:"name"`
-	Enabled      bool                   `json:"enabled"`
-	Priority     int                    `json:"priority"`
-	Match        stringOrList           `json:"match"`
-	SplitRefs    stringOrList           `json:"split_refs"`
-	FallbackDNS  stringOrList           `json:"fallback_dns"`
-	DNSMode      string                 `json:"dns_mode"`
-	QueryTimeout string                 `json:"query_timeout"`
-	IPPrefer     string                 `json:"ip_prefer"`
-	ECS          ECSPolicyJSON          `json:"ecs"`
-	CloudReplace CloudReplacePolicyJSON `json:"cloud_replace"`
+	Name               string                 `json:"name"`
+	Enabled            bool                   `json:"enabled"`
+	Priority           int                    `json:"priority"`
+	Match              stringOrList           `json:"match"`
+	SplitRefs          stringOrList           `json:"split_refs"`
+	FallbackDNS        stringOrList           `json:"fallback_dns"`
+	DNSMode            string                 `json:"dns_mode"`
+	QueryTimeout       string                 `json:"query_timeout"`
+	IPPrefer           string                 `json:"ip_prefer"`
+	ECS                ECSPolicyJSON          `json:"ecs"`
+	CloudReplace       CloudReplacePolicyJSON `json:"cloud_replace"`
+	DisableBackupDNS   bool                   `json:"disable_backup_dns,omitempty"`
+	FallbackNonCN      bool                   `json:"fallback_non_cn,omitempty"`
+	SkipPollutionCheck bool                   `json:"skip_pollution_check,omitempty"`
 
 	LegacyDNS stringOrList `json:"dns,omitempty"`
 }
@@ -188,6 +210,7 @@ type CustomGroupJSON struct {
 func cloudReplacePolicyToJSON(p CloudReplacePolicy) CloudReplacePolicyJSON {
 	return CloudReplacePolicyJSON{
 		Override:  p.Override,
+		Mode:      p.Mode,
 		CFDomain:  p.CFDomain,
 		AWSDomain: p.AWSDomain,
 		CFAPI:     p.CFAPI,
@@ -199,6 +222,7 @@ func cloudReplacePolicyToJSON(p CloudReplacePolicy) CloudReplacePolicyJSON {
 func cloudReplacePolicyFromJSON(p CloudReplacePolicyJSON) CloudReplacePolicy {
 	return CloudReplacePolicy{
 		Override:  p.Override,
+		Mode:      p.Mode,
 		CFDomain:  p.CFDomain,
 		AWSDomain: p.AWSDomain,
 		CFAPI:     p.CFAPI,
@@ -223,10 +247,12 @@ type legacyClientGroupJSON struct {
 
 // ECSPolicyJSON ECS 策略的 JSON 表示（缺字段时为零值＝关闭，老配置不受影响）
 type ECSPolicyJSON struct {
-	Enabled bool   `json:"enabled"`
-	ISPType string `json:"isp_type"`
-	Subnet  string `json:"subnet"`
-	Auto    bool   `json:"auto,omitempty"` // 自动模式：按真实客户端 IP 推导，忽略 subnet
+	Enabled    bool   `json:"enabled"`
+	ISPType    string `json:"isp_type"`
+	Subnet     string `json:"subnet"`
+	Auto       bool   `json:"auto,omitempty"` // 自动模式：按真实客户端 IP 推导，忽略 subnet
+	AutoV4Bits int    `json:"auto_v4_bits,omitempty"`
+	AutoV6Bits int    `json:"auto_v6_bits,omitempty"`
 }
 
 // CacheJSON 缓存配置的 JSON 表示
@@ -238,6 +264,20 @@ type CacheJSON struct {
 	MinTTL          string `json:"min_ttl,omitempty"`          // TTL 下限，空/0 表示不启用
 	MaxTTL          string `json:"max_ttl,omitempty"`          // TTL 上限，空/0 表示不启用
 	MemoryBudgetMB  int64  `json:"memory_budget_mb,omitempty"` // 缓存内存预算（MB），0 表示不启用自适应
+	Optimistic      bool   `json:"optimistic"`                 // 热点临期预取
+}
+
+// AntiPollutionJSON 防污染配置的 JSON 表示
+type AntiPollutionJSON struct {
+	Enabled               bool         `json:"enabled"`
+	Action                string       `json:"action"`
+	CheckBogon            bool         `json:"check_bogon"`
+	CheckGFWIPs           bool         `json:"check_gfw_ips"`
+	FallbackNonCN         bool         `json:"fallback_non_cn"`
+	StripUnmatchedECS     bool         `json:"strip_unmatched_ecs"`
+	PrivateDomainSuffixes stringOrList `json:"private_domain_suffixes,omitempty"`
+	BlacklistFile         string       `json:"blacklist_file,omitempty"`
+	BlacklistURL          string       `json:"blacklist_url,omitempty"`
 }
 
 // RateLimitJSON 入站限流与反放大配置的 JSON 表示
@@ -285,7 +325,22 @@ func (j *ConfigJSON) UnmarshalJSON(data []byte) error {
 				if _, ok := cmap["memory_budget_mb"]; ok {
 					j.hasMemoryBudgetMB = true
 				}
+				if _, ok := cmap["optimistic"]; ok {
+					j.hasCacheOptimistic = true
+				}
 			}
+		}
+		if _, ok := raw["anti_pollution"]; ok {
+			j.hasAntiPollution = true
+		}
+		if _, ok := raw["aws_services"]; ok {
+			j.hasAWSServices = true
+		}
+		if _, ok := raw["clean_dns_use_proxy"]; ok {
+			j.hasCleanDNSUseProxy = true
+		}
+		if _, ok := raw["proxy_fallback_direct"]; ok {
+			j.hasProxyFallbackDirect = true
 		}
 	}
 	return nil
@@ -307,12 +362,17 @@ func (c *Config) ToJSON() *ConfigJSON {
 			Refresh:          l.Refresh.String(),
 			EnableCloudCheck: l.EnableCloudCheck,
 			ECS: ECSPolicyJSON{
-				Enabled: l.ECS.Enabled,
-				ISPType: l.ECS.ISPType,
-				Subnet:  l.ECS.Subnet,
-				Auto:    l.ECS.Auto,
+				Enabled:    l.ECS.Enabled,
+				ISPType:    l.ECS.ISPType,
+				Subnet:     l.ECS.Subnet,
+				Auto:       l.ECS.Auto,
+				AutoV4Bits: l.ECS.AutoV4Bits,
+				AutoV6Bits: l.ECS.AutoV6Bits,
 			},
-			IPPrefer: l.IPPrefer,
+			IPPrefer:           l.IPPrefer,
+			DisableBackupDNS:   l.DisableBackupDNS,
+			FallbackNonCN:      l.FallbackNonCN,
+			SkipPollutionCheck: l.SkipPollutionCheck,
 		})
 	}
 
@@ -327,12 +387,17 @@ func (c *Config) ToJSON() *ConfigJSON {
 			QueryTimeout: durOrEmpty(g.QueryTimeout),
 			IPPrefer:     g.IPPrefer,
 			ECS: ECSPolicyJSON{
-				Enabled: g.ECS.Enabled,
-				ISPType: g.ECS.ISPType,
-				Subnet:  g.ECS.Subnet,
-				Auto:    g.ECS.Auto,
+				Enabled:    g.ECS.Enabled,
+				ISPType:    g.ECS.ISPType,
+				Subnet:     g.ECS.Subnet,
+				Auto:       g.ECS.Auto,
+				AutoV4Bits: g.ECS.AutoV4Bits,
+				AutoV6Bits: g.ECS.AutoV6Bits,
 			},
-			CloudReplace: cloudReplacePolicyToJSON(g.CloudReplace),
+			CloudReplace:       cloudReplacePolicyToJSON(g.CloudReplace),
+			DisableBackupDNS:   g.DisableBackupDNS,
+			FallbackNonCN:      g.FallbackNonCN,
+			SkipPollutionCheck: g.SkipPollutionCheck,
 		})
 	}
 
@@ -349,12 +414,17 @@ func (c *Config) ToJSON() *ConfigJSON {
 			QueryTimeout: durOrEmpty(g.QueryTimeout),
 			IPPrefer:     g.IPPrefer,
 			ECS: ECSPolicyJSON{
-				Enabled: g.ECS.Enabled,
-				ISPType: g.ECS.ISPType,
-				Subnet:  g.ECS.Subnet,
-				Auto:    g.ECS.Auto,
+				Enabled:    g.ECS.Enabled,
+				ISPType:    g.ECS.ISPType,
+				Subnet:     g.ECS.Subnet,
+				Auto:       g.ECS.Auto,
+				AutoV4Bits: g.ECS.AutoV4Bits,
+				AutoV6Bits: g.ECS.AutoV6Bits,
 			},
-			CloudReplace: cloudReplacePolicyToJSON(g.CloudReplace),
+			CloudReplace:       cloudReplacePolicyToJSON(g.CloudReplace),
+			DisableBackupDNS:   g.DisableBackupDNS,
+			FallbackNonCN:      g.FallbackNonCN,
+			SkipPollutionCheck: g.SkipPollutionCheck,
 		})
 	}
 
@@ -391,6 +461,7 @@ func (c *Config) ToJSON() *ConfigJSON {
 			MinTTL:          durString(c.Cache.MinTTL),
 			MaxTTL:          durString(c.Cache.MaxTTL),
 			MemoryBudgetMB:  c.Cache.MemoryBudget / (1 << 20),
+			Optimistic:      c.Cache.Optimistic,
 		},
 		QueryLog: QueryLogJSON{
 			Enabled:   c.QueryLog.Enabled,
@@ -399,6 +470,23 @@ func (c *Config) ToJSON() *ConfigJSON {
 		},
 		EnableCloudflareCheck: c.EnableCloudflareCheck,
 		EnableAWSCheck:        c.EnableAWSCheck,
+		AWSServices:           stringOrList(c.AWSServices),
+		BootstrapDNS:          stringOrList(c.BootstrapDNS),
+		CleanDNS:              stringOrList(c.CleanDNS),
+		UpstreamProxies:       stringOrList(c.UpstreamProxies),
+		CleanDNSUseProxy:      c.CleanDNSUseProxy,
+		ProxyFallbackDirect:   c.ProxyFallbackDirect,
+		AntiPollution: AntiPollutionJSON{
+			Enabled:               c.AntiPollution.Enabled,
+			Action:                c.AntiPollution.Action,
+			CheckBogon:            c.AntiPollution.CheckBogon,
+			CheckGFWIPs:           c.AntiPollution.CheckGFWIPs,
+			FallbackNonCN:         c.AntiPollution.FallbackNonCN,
+			StripUnmatchedECS:     c.AntiPollution.StripUnmatchedECS,
+			PrivateDomainSuffixes: stringOrList(c.AntiPollution.PrivateDomainSuffixes),
+			BlacklistFile:         c.AntiPollution.BlacklistFile,
+			BlacklistURL:          c.AntiPollution.BlacklistURL,
+		},
 
 		EnableDot:         c.EnableDoT,
 		DotAddr:           c.DoTAddr,
@@ -521,12 +609,17 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 			Refresh:          refresh,
 			EnableCloudCheck: l.EnableCloudCheck,
 			ECS: ECSPolicy{
-				Enabled: l.ECS.Enabled,
-				ISPType: l.ECS.ISPType,
-				Subnet:  l.ECS.Subnet,
-				Auto:    l.ECS.Auto,
+				Enabled:    l.ECS.Enabled,
+				ISPType:    l.ECS.ISPType,
+				Subnet:     l.ECS.Subnet,
+				Auto:       l.ECS.Auto,
+				AutoV4Bits: l.ECS.AutoV4Bits,
+				AutoV6Bits: l.ECS.AutoV6Bits,
 			},
-			IPPrefer: l.IPPrefer,
+			IPPrefer:           l.IPPrefer,
+			DisableBackupDNS:   l.DisableBackupDNS,
+			FallbackNonCN:      l.FallbackNonCN,
+			SkipPollutionCheck: l.SkipPollutionCheck,
 		})
 	}
 	if len(splitLists) == 0 {
@@ -581,10 +674,38 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 		Cache: CacheConfig{
 			MaxItems:        j.Cache.MaxItems,
 			MaxAsyncWorkers: j.Cache.MaxAsyncWorkers,
+			Optimistic:      j.Cache.Optimistic || !j.hasCacheOptimistic,
 		},
 		QueryLog:              queryLog,
 		EnableCloudflareCheck: j.EnableCloudflareCheck,
 		EnableAWSCheck:        j.EnableAWSCheck,
+		AWSServices:           []string(j.AWSServices),
+		BootstrapDNS:          []string(j.BootstrapDNS),
+		CleanDNS:              []string(j.CleanDNS),
+		UpstreamProxies:       []string(j.UpstreamProxies),
+		CleanDNSUseProxy:      j.CleanDNSUseProxy || !j.hasCleanDNSUseProxy,
+		ProxyFallbackDirect:   j.ProxyFallbackDirect || !j.hasProxyFallbackDirect,
+	}
+	if !j.hasAWSServices && len(cfg.AWSServices) == 0 {
+		cfg.AWSServices = append([]string(nil), def.AWSServices...)
+	}
+	if !j.hasAntiPollution {
+		cfg.AntiPollution = def.AntiPollution
+	} else {
+		cfg.AntiPollution = AntiPollutionConfig{
+			Enabled:               j.AntiPollution.Enabled,
+			Action:                j.AntiPollution.Action,
+			CheckBogon:            j.AntiPollution.CheckBogon,
+			CheckGFWIPs:           j.AntiPollution.CheckGFWIPs,
+			FallbackNonCN:         j.AntiPollution.FallbackNonCN,
+			StripUnmatchedECS:     j.AntiPollution.StripUnmatchedECS,
+			PrivateDomainSuffixes: []string(j.AntiPollution.PrivateDomainSuffixes),
+			BlacklistFile:         j.AntiPollution.BlacklistFile,
+			BlacklistURL:          j.AntiPollution.BlacklistURL,
+		}
+		if cfg.AntiPollution.Action == "" {
+			cfg.AntiPollution.Action = def.AntiPollution.Action
+		}
 	}
 
 	ispGroups := make([]ISPGroup, 0, len(j.ISPGroups))
@@ -611,12 +732,17 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 			QueryTimeout: groupQueryTimeout,
 			IPPrefer:     g.IPPrefer,
 			ECS: ECSPolicy{
-				Enabled: g.ECS.Enabled,
-				ISPType: g.ECS.ISPType,
-				Subnet:  g.ECS.Subnet,
-				Auto:    g.ECS.Auto,
+				Enabled:    g.ECS.Enabled,
+				ISPType:    g.ECS.ISPType,
+				Subnet:     g.ECS.Subnet,
+				Auto:       g.ECS.Auto,
+				AutoV4Bits: g.ECS.AutoV4Bits,
+				AutoV6Bits: g.ECS.AutoV6Bits,
 			},
-			CloudReplace: cloudReplacePolicyFromJSON(g.CloudReplace),
+			CloudReplace:       cloudReplacePolicyFromJSON(g.CloudReplace),
+			DisableBackupDNS:   g.DisableBackupDNS,
+			FallbackNonCN:      g.FallbackNonCN,
+			SkipPollutionCheck: g.SkipPollutionCheck,
 		})
 	}
 
@@ -641,12 +767,17 @@ func (j *ConfigJSON) ToConfig() (*Config, error) {
 			QueryTimeout: groupQueryTimeout,
 			IPPrefer:     g.IPPrefer,
 			ECS: ECSPolicy{
-				Enabled: g.ECS.Enabled,
-				ISPType: g.ECS.ISPType,
-				Subnet:  g.ECS.Subnet,
-				Auto:    g.ECS.Auto,
+				Enabled:    g.ECS.Enabled,
+				ISPType:    g.ECS.ISPType,
+				Subnet:     g.ECS.Subnet,
+				Auto:       g.ECS.Auto,
+				AutoV4Bits: g.ECS.AutoV4Bits,
+				AutoV6Bits: g.ECS.AutoV6Bits,
 			},
-			CloudReplace: cloudReplacePolicyFromJSON(g.CloudReplace),
+			CloudReplace:       cloudReplacePolicyFromJSON(g.CloudReplace),
+			DisableBackupDNS:   g.DisableBackupDNS,
+			FallbackNonCN:      g.FallbackNonCN,
+			SkipPollutionCheck: g.SkipPollutionCheck,
 		})
 	}
 

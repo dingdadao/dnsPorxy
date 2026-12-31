@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,9 +89,20 @@ type RefactoredHandler struct {
 	certStore          *CertStore
 	clientGroupMatcher *ClientGroupMatcher
 	guard              *InboundGuard
+	pollutionDetector  *PollutionDetector
+	bootstrapResolver  *BootstrapResolver
+	proxyPool          *ProxyPool
 
 	// 并发 miss 合并：同一 scope+域名+qtype+模式+上游集合的回源只发一次
 	upstreamFlight singleflight.Group
+
+	// 路由感知的后台异步刷新队列（用于 RFC 8767 Serve-Stale 与热点临期预取）
+	routeRefreshCh   chan routeRefreshTask
+	routeRefreshSet  map[string]struct{}
+	routeRefreshMu   sync.Mutex
+	routeRefreshStop chan struct{}
+	routeRefreshOnce sync.Once
+	routeRefreshWG   sync.WaitGroup
 
 	// 运营商段库（按运营商自动分组的数据来源）
 	sourceMu       sync.Mutex
@@ -120,35 +132,65 @@ func NewRefactoredHandler(cfg *config.Config, logger *utils.EnhancedLogger, qlog
 	// 创建核心组件（移除指标系统）
 	cloudDetector := NewCloudDetector(logger, nil)
 
-	// 设置替换域名配置
+	// 设置替换域名与 AWS 服务过滤配置
 	cloudDetector.SetReplaceDomains(cfg.ReplaceCFDomain, cfg.ReplaceAWSDomain)
 	cloudDetector.SetReplaceDomainsAll(allReplaceDomains(cfg))
+	cloudDetector.SetAWSServices(cfg.AWSServices)
 
-	// 创建连接池
+	// 独立 Bootstrap 解析器与上游出站代理池
+	bootstrapResolver := NewBootstrapResolver()
+	bootstrapResolver.Update(cfg.BootstrapDNS, cfg.Upstream)
+	proxyPool := NewProxyPool(logger)
+	proxyPool.Update(cfg.UpstreamProxies, cfg.ProxyFallbackDirect)
+
+	// 创建连接池并统一注入 BootstrapResolver 与 ProxyPool
 	dotConnPool := NewDoTConnPool()
-	dotConnPool.SetBootstrapResolver(cfg.Upstream) // 用 UDP 上游解析 DoT 主机名，不依赖系统 DNS
+	dotConnPool.SetBootstrap(bootstrapResolver)
+	dotConnPool.SetBootstrapResolver(cfg.Upstream)
+	dotConnPool.SetProxyPool(proxyPool)
 	dohConnPool := NewDoHConnPool()
+	dohConnPool.SetBootstrap(bootstrapResolver)
+	dohConnPool.SetProxyPool(proxyPool)
 	doh3ConnPool := NewDoH3ConnPool()
+	doh3ConnPool.SetBootstrap(bootstrapResolver)
 	udpConnPool := NewUDPConnPool()
 	tcpConnPool := NewTCPConnPool()
+
+	// 防污染检测器
+	pollutionDetector := NewPollutionDetector(cfg.AntiPollution, logger)
+	if cfg.AntiPollution.BlacklistFile != "" || cfg.AntiPollution.BlacklistURL != "" {
+		go func(filePath, url string) {
+			if err := pollutionDetector.ReloadBlacklist(filePath, url); err != nil {
+				logger.Warn("⚠️ [防污染自定义黑名单加载失败] ", map[string]interface{}{
+					"error": err.Error(),
+				})
+			}
+		}(cfg.AntiPollution.BlacklistFile, cfg.AntiPollution.BlacklistURL)
+	}
 
 	// 创建缓存管理器（云检测统一在查询流程中执行，缓存层不做云检测）
 	cacheManager := NewCacheManager(cfg, logger)
 
 	// 初始化处理器结构体
 	handler := &RefactoredHandler{
-		config:        cfg,
-		Logger:        logger, // 使用公共字段
-		cacheManager:  cacheManager,
-		cloudDetector: cloudDetector,
-		dotConnPool:   dotConnPool,
-		dohConnPool:   dohConnPool,
-		doh3ConnPool:  doh3ConnPool,
-		udpConnPool:   udpConnPool,
-		tcpConnPool:   tcpConnPool,
-		queryLog:      qlog,
-		ctx:           ctx,
-		cancel:        cancel,
+		config:            cfg,
+		Logger:            logger, // 使用公共字段
+		cacheManager:      cacheManager,
+		cloudDetector:     cloudDetector,
+		pollutionDetector: pollutionDetector,
+		bootstrapResolver: bootstrapResolver,
+		proxyPool:         proxyPool,
+		dotConnPool:       dotConnPool,
+		dohConnPool:       dohConnPool,
+		doh3ConnPool:      doh3ConnPool,
+		udpConnPool:       udpConnPool,
+		tcpConnPool:       tcpConnPool,
+		queryLog:          qlog,
+		routeRefreshCh:    make(chan routeRefreshTask, 1024),
+		routeRefreshSet:   make(map[string]struct{}),
+		routeRefreshStop:  make(chan struct{}),
+		ctx:               ctx,
+		cancel:            cancel,
 	}
 
 	// 根据上游配置选择查询优化器
@@ -162,6 +204,10 @@ func NewRefactoredHandler(cfg *config.Config, logger *utils.EnhancedLogger, qlog
 		modernOptimizer.doHQueryFunc = handler.getDoHQueryFunc()
 		modernOptimizer.doTQueryFunc = handler.getDoTQueryFunc()
 		modernOptimizer.doH3QueryFunc = handler.getDoH3QueryFunc()
+		// 混配明文+加密上游竞速时，阻断明文污染包/无SOA空包抢答取消加密查询
+		modernOptimizer.pollutionSuspect = func(domain string, resp *dns.Msg, fromEnc bool) bool {
+			return pollutionDetector.CheckResponse(domain, resp, fromEnc, false, nil).Polluted
+		}
 		queryOptimizer = modernOptimizer
 		logger.Info("🚀 [使用现代DNS查询优化器] ", map[string]interface{}{
 			"rule":           "MODERN_OPTIMIZER_SELECTED",
@@ -252,7 +298,8 @@ func NewRefactoredHandler(cfg *config.Config, logger *utils.EnhancedLogger, qlog
 		// 即使加载失败也继续启动，确保服务可用
 	}
 
-	// 启动后台任务
+	// 启动后台任务与路由感知的异步缓存刷新工作池
+	handler.startRouteRefreshWorkers(cfg.Cache.MaxAsyncWorkers)
 	handler.taskScheduler.StartBackgroundTasks()
 
 	logger.Info("🚀 重构后DNS处理器初始化完成")
@@ -308,6 +355,49 @@ func (h *RefactoredHandler) ApplyConfig(cfg *config.Config) bool {
 	h.cnameProcessor.UpdateConfig(cfg)
 	h.cloudDetector.SetReplaceDomains(cfg.ReplaceCFDomain, cfg.ReplaceAWSDomain)
 	h.cloudDetector.SetReplaceDomainsAll(allReplaceDomains(cfg))
+	h.cloudDetector.SetAWSServices(cfg.AWSServices)
+	if h.bootstrapResolver != nil && (!slices.Equal(old.BootstrapDNS, cfg.BootstrapDNS) || !slices.Equal(old.Upstream, cfg.Upstream)) {
+		h.bootstrapResolver.Update(cfg.BootstrapDNS, cfg.Upstream)
+		if !slices.Equal(old.BootstrapDNS, cfg.BootstrapDNS) {
+			if h.dohConnPool != nil {
+				h.dohConnPool.SetBootstrap(h.bootstrapResolver)
+			}
+			if h.doh3ConnPool != nil {
+				h.doh3ConnPool.SetBootstrap(h.bootstrapResolver)
+			}
+		}
+	}
+	if h.proxyPool != nil && (!slices.Equal(old.UpstreamProxies, cfg.UpstreamProxies) || old.ProxyFallbackDirect != cfg.ProxyFallbackDirect) {
+		h.proxyPool.Update(cfg.UpstreamProxies, cfg.ProxyFallbackDirect)
+		if h.dohConnPool != nil {
+			h.dohConnPool.SetProxyPool(h.proxyPool)
+		}
+		if h.dotConnPool != nil {
+			h.dotConnPool.SetProxyPool(h.proxyPool)
+		}
+	}
+	if h.pollutionDetector != nil {
+		h.pollutionDetector.UpdateConfig(cfg.AntiPollution)
+		if old.AntiPollution.BlacklistFile != cfg.AntiPollution.BlacklistFile ||
+			old.AntiPollution.BlacklistURL != cfg.AntiPollution.BlacklistURL {
+			go func(filePath, url string) {
+				if err := h.pollutionDetector.ReloadBlacklist(filePath, url); err != nil {
+					h.Logger.Warn("⚠️ [热更新防污染黑名单失败] ", map[string]interface{}{
+						"error": err.Error(),
+					})
+				}
+			}(cfg.AntiPollution.BlacklistFile, cfg.AntiPollution.BlacklistURL)
+		}
+	}
+	if !slices.Equal(old.AWSServices, cfg.AWSServices) && cfg.EnableAWSCheck && cfg.AWSNetFile != "" {
+		go func(f string) {
+			if err := h.cloudDetector.loadAWSRanges(f); err != nil {
+				h.Logger.Warn("⚠️ [热更新 AWS 服务过滤重载网段失败] ", map[string]interface{}{
+					"error": err.Error(),
+				})
+			}
+		}(cfg.AWSNetFile)
+	}
 	h.matcherHandler.UpdateConfig(cfg)
 	h.fileLoader.UpdateConfig(cfg)
 	h.clientGroupMatcher.UpdateGroups(cfg.ISPGroups, cfg.CustomGroups)
@@ -335,6 +425,11 @@ func (h *RefactoredHandler) ApplyConfig(cfg *config.Config) bool {
 	if splitListsRoutingChanged(old.SplitLists, cfg.SplitLists) || old.IPPrefer != cfg.IPPrefer ||
 		old.DNSMode != cfg.DNSMode || old.BackupDNS != cfg.BackupDNS ||
 		!slices.Equal(old.Upstream, cfg.Upstream) ||
+		!slices.Equal(old.CleanDNS, cfg.CleanDNS) ||
+		!slices.Equal(old.UpstreamProxies, cfg.UpstreamProxies) ||
+		old.CleanDNSUseProxy != cfg.CleanDNSUseProxy ||
+		!slices.Equal(old.AWSServices, cfg.AWSServices) ||
+		antiPollutionRoutingChanged(old.AntiPollution, cfg.AntiPollution) ||
 		old.EnableCloudflareCheck != cfg.EnableCloudflareCheck ||
 		old.EnableAWSCheck != cfg.EnableAWSCheck ||
 		old.ReplaceCFDomain != cfg.ReplaceCFDomain ||
@@ -379,17 +474,26 @@ func (h *RefactoredHandler) ApplyConfig(cfg *config.Config) bool {
 		old.WebTLSAddr != cfg.WebTLSAddr
 }
 
+// antiPollutionRoutingChanged 判断防污染策略变化是否会影响已缓存结果
+func antiPollutionRoutingChanged(a, b config.AntiPollutionConfig) bool {
+	return a.Enabled != b.Enabled || a.Action != b.Action ||
+		a.CheckBogon != b.CheckBogon || a.CheckGFWIPs != b.CheckGFWIPs ||
+		a.FallbackNonCN != b.FallbackNonCN || a.StripUnmatchedECS != b.StripUnmatchedECS ||
+		a.BlacklistFile != b.BlacklistFile || a.BlacklistURL != b.BlacklistURL ||
+		!slices.Equal(a.PrivateDomainSuffixes, b.PrivateDomainSuffixes)
+}
+
 // allReplaceDomains 汇总全部替换域名（全局 + 各分组覆写），供云检测跳过替换域名自检
 func allReplaceDomains(cfg *config.Config) []string {
 	out := make([]string, 0, 2+len(cfg.ISPGroups)+len(cfg.CustomGroups))
 	out = append(out, cfg.ReplaceCFDomain, cfg.ReplaceAWSDomain)
 	for _, g := range cfg.ISPGroups {
-		if g.CloudReplace.Override {
+		if g.CloudReplace.IsOverride() {
 			out = append(out, g.CloudReplace.CFDomain, g.CloudReplace.AWSDomain)
 		}
 	}
 	for _, g := range cfg.CustomGroups {
-		if g.CloudReplace.Override {
+		if g.CloudReplace.IsOverride() {
 			out = append(out, g.CloudReplace.CFDomain, g.CloudReplace.AWSDomain)
 		}
 	}
@@ -407,6 +511,9 @@ func clientGroupsRoutingChanged(old, cur *config.Config) bool {
 		a, b := old.ISPGroups[i], cur.ISPGroups[i]
 		if a.ISP != b.ISP || a.Enabled != b.Enabled || a.DNSMode != b.DNSMode ||
 			a.IPPrefer != b.IPPrefer ||
+			a.DisableBackupDNS != b.DisableBackupDNS ||
+			a.FallbackNonCN != b.FallbackNonCN ||
+			a.SkipPollutionCheck != b.SkipPollutionCheck ||
 			!slices.Equal(a.SplitRefs, b.SplitRefs) ||
 			!slices.Equal(a.FallbackDNS, b.FallbackDNS) ||
 			a.ECS != b.ECS ||
@@ -418,6 +525,9 @@ func clientGroupsRoutingChanged(old, cur *config.Config) bool {
 		a, b := old.CustomGroups[i], cur.CustomGroups[i]
 		if a.Name != b.Name || a.Enabled != b.Enabled || a.Priority != b.Priority ||
 			a.DNSMode != b.DNSMode || a.IPPrefer != b.IPPrefer ||
+			a.DisableBackupDNS != b.DisableBackupDNS ||
+			a.FallbackNonCN != b.FallbackNonCN ||
+			a.SkipPollutionCheck != b.SkipPollutionCheck ||
 			!slices.Equal(a.Match, b.Match) ||
 			!slices.Equal(a.SplitRefs, b.SplitRefs) ||
 			!slices.Equal(a.FallbackDNS, b.FallbackDNS) ||
@@ -575,6 +685,8 @@ func splitListsRoutingChanged(old, cur []config.SplitList) bool {
 			a.DomainFile != b.DomainFile || a.DomainURL != b.DomainURL ||
 			a.DNSMode != b.DNSMode || a.IPPrefer != b.IPPrefer ||
 			a.EnableCloudCheck != b.EnableCloudCheck || a.QueryTimeout != b.QueryTimeout ||
+			a.DisableBackupDNS != b.DisableBackupDNS || a.FallbackNonCN != b.FallbackNonCN ||
+			a.SkipPollutionCheck != b.SkipPollutionCheck ||
 			!slices.Equal(a.DNS, b.DNS) {
 			return true
 		}
@@ -585,27 +697,40 @@ func splitListsRoutingChanged(old, cur []config.SplitList) bool {
 // ServeDNS 实现dns.Handler接口（带panic恢复与协议守卫）
 // queryRoute 一次查询的分流结果与缓存作用域。
 // 由 ServeDNS 统一解析后传给各处理分支，避免「缓存作用域」与「实际回源路由」两处
-// 各自 resolveRoute 出现分叉（ECS 自动模式的缓存分区依赖两者完全一致）。
+// 各自 resolveRoute 出现分叉（共享分流缓存与 ECS 自动分区依赖两者完全一致）。
 type queryRoute struct {
-	scope          string         // 客户端线路 scope（日志/统计用）
-	decision       SplitDecision  // 分流决策（含列表级 ECS/预算/偏好）
-	clientDecision ClientDecision // 客户端分组决策（云替换覆写等需要）
-	clientIP       netip.Addr     // 还原出的真实客户端地址
-	cacheScope     string         // 缓存作用域：ECS 自动模式下再叠加推导前缀
+	scope           string         // 客户端线路 scope（日志/统计用）
+	decision        SplitDecision  // 分流决策（含列表级 ECS/预算/偏好/防污染策略）
+	clientDecision  ClientDecision // 客户端分组决策（云替换覆写/禁用等需要）
+	clientIP        netip.Addr     // 还原出的真实客户端地址
+	cacheScope      string         // 有效缓存作用域（同路由分流共享 list:<name>，分组覆写或 ECS Auto 自动隔离）
+	sharedBaseScope string         // ECS Auto 模式下不含 |ecs:<prefix> 的基础共享作用域（RFC 7871 ScopeNetmask=0 复用）
+	qclass          uint16         // 查询类别（非 IN 时单独隔离）
 }
 
-// buildRoute 解析一次查询的分流结果与缓存作用域
+// buildRoute 解析一次查询的分流结果与缓存作用域（默认 IN 类，兼容旧调用）
 func (h *RefactoredHandler) buildRoute(w dns.ResponseWriter, domain, scope string) queryRoute {
+	return h.buildRouteWithClass(w, domain, scope, dns.ClassINET)
+}
+
+func (h *RefactoredHandler) buildRouteWithClass(w dns.ResponseWriter, domain, scope string, qclass uint16) queryRoute {
 	clientDecision := h.clientDecisionFromScope(scope)
 	// verbose=false：缓存命中路径也要走这里算缓存作用域，不能每条命中都打一次路由日志
 	decision, _ := h.resolveRoute(domain, clientDecision, false)
 	clientIP, _ := h.ResolveClientIP(w)
+	primary, shared := effectiveCacheScope(scope, clientDecision, decision, clientIP)
+	if qclass != 0 && qclass != dns.ClassINET {
+		primary = "qc:" + strconv.Itoa(int(qclass)) + "|" + primary
+		shared = ""
+	}
 	return queryRoute{
-		scope:          scope,
-		decision:       decision,
-		clientDecision: clientDecision,
-		clientIP:       clientIP,
-		cacheScope:     cacheScopeFor(scope, decision, clientIP),
+		scope:           scope,
+		decision:        decision,
+		clientDecision:  clientDecision,
+		clientIP:        clientIP,
+		cacheScope:      primary,
+		sharedBaseScope: shared,
+		qclass:          qclass,
 	}
 }
 
@@ -781,36 +906,44 @@ func (h *RefactoredHandler) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 		}
 	}
 
-	// 分流决策与缓存作用域统一解析：ECS 自动模式按客户端网段分区缓存，
-	// 四条处理路径（RD=0 / A-AAAA 偏好 / 普通 / 非IP）必须用同一个 cacheScope。
-	route := h.buildRoute(w, domain, scope)
+	// 分流决策与缓存作用域统一解析：共享分流列表缓存 + ECS 自动模式按客户端网段分区 + 非 IN 类隔离
+	route := h.buildRouteWithClass(w, domain, scope, q.Qclass)
 
-	// 协议守卫：RD=0的非递归请求仅用缓存回答，缓存未命中回REFUSED
+	// 协议守卫：RD=0的非递归请求仅用缓存回答（支持普通与云替换缓存），缓存未命中回REFUSED
 	if !req.RecursionDesired {
-		if s, ok := h.cacheManager.GetServeScoped(route.cacheScope, domain, q.Qtype); ok {
+		if s, ok := h.lookupCacheServe(route, domain, q.Qtype); ok {
 			h.serveCacheHit(w, req, s)
-			h.recordQuery(w, querylog.Entry{
+			tier := "wire"
+			if s.IsCloud {
+				tier = "cloud"
+			}
+			h.recordQueryWithTier(w, querylog.Entry{
 				Domain: domain, QType: dns.TypeToString[q.Qtype],
 				Action: querylog.ActionCache, Rcode: dns.RcodeToString[s.Rcode],
 				Answers: s.Answers,
-			})
+			}, tier)
 			return
 		}
-		resp, hit, _, _ := h.cacheManager.GetScoped(route.cacheScope, domain, q.Qtype)
-		if !hit {
-			h.sendErrorResponse(w, req, dns.RcodeRefused)
-			h.recordQuery(w, querylog.Entry{
+		if m := h.lookupCacheMeta(route, domain, q.Qtype); m.Hit && m.Response != nil {
+			h.writeCachedResponse(w, req, m.Response)
+			tier := "msg"
+			if m.IsStale {
+				tier = "stale"
+			} else if m.IsCloud {
+				tier = "cloud"
+			}
+			h.recordQueryWithTier(w, querylog.Entry{
 				Domain: domain, QType: dns.TypeToString[q.Qtype],
-				Action: querylog.ActionRefused, Rcode: dns.RcodeToString[dns.RcodeRefused],
-				Answers: "RD=0 且缓存未命中",
-			})
+				Action: querylog.ActionCache, Rcode: dns.RcodeToString[m.Response.Rcode],
+				Answers: answersSummary(m.Response),
+			}, tier)
 			return
 		}
-		h.writeCachedResponse(w, req, resp)
+		h.sendErrorResponse(w, req, dns.RcodeRefused)
 		h.recordQuery(w, querylog.Entry{
 			Domain: domain, QType: dns.TypeToString[q.Qtype],
-			Action: querylog.ActionCache, Rcode: dns.RcodeToString[resp.Rcode],
-			Answers: answersSummary(resp),
+			Action: querylog.ActionRefused, Rcode: dns.RcodeToString[dns.RcodeRefused],
+			Answers: "RD=0 且缓存未命中",
 		})
 		return
 	}
@@ -838,63 +971,556 @@ func (h *RefactoredHandler) processNonIPQuery(w dns.ResponseWriter, req *dns.Msg
 	h.processNonIPQueryWithRoute(w, req, domain, qtype, h.buildRoute(w, domain, scope))
 }
 
-// processNonIPQueryWithRoute 处理非IP记录类型（如NS、MX、TXT等）。
-// 与 A/AAAA 路径保持一致：命中分流列表时同样按列表 ECS 策略处理请求副本，
-// 缓存读写使用 route.cacheScope（ECS 自动模式据此按客户端网段分区）。
+// routeRefreshTask 路由感知的后台异步刷新任务（用于 Serve-Stale 与热点临期预取）
+type routeRefreshTask struct {
+	key    string
+	domain string
+	qtype  uint16
+	route  queryRoute
+	isIP   bool
+}
+
+func (h *RefactoredHandler) startRouteRefreshWorkers(n int) {
+	if n <= 0 {
+		n = 2
+	}
+	for i := 0; i < n; i++ {
+		h.routeRefreshWG.Add(1)
+		go func() {
+			defer h.routeRefreshWG.Done()
+			for {
+				select {
+				case <-h.routeRefreshStop:
+					return
+				case task := <-h.routeRefreshCh:
+					h.runRouteRefresh(task)
+				}
+			}
+		}()
+	}
+}
+
+func (h *RefactoredHandler) stopRouteRefreshWorkers() {
+	if h.routeRefreshStop == nil {
+		return
+	}
+	h.routeRefreshOnce.Do(func() {
+		close(h.routeRefreshStop)
+	})
+	h.routeRefreshWG.Wait()
+}
+
+func (h *RefactoredHandler) submitRouteRefresh(domain string, qtype uint16, route queryRoute, isIP bool) {
+	if h.routeRefreshCh == nil || h.routeRefreshStop == nil {
+		return
+	}
+	key := fmt.Sprintf("%s|%s|%d", route.cacheScope, domain, qtype)
+	h.routeRefreshMu.Lock()
+	if _, exists := h.routeRefreshSet[key]; exists {
+		h.routeRefreshMu.Unlock()
+		return
+	}
+	h.routeRefreshSet[key] = struct{}{}
+	h.routeRefreshMu.Unlock()
+
+	task := routeRefreshTask{key: key, domain: domain, qtype: qtype, route: route, isIP: isIP}
+	select {
+	case h.routeRefreshCh <- task:
+	default:
+		h.routeRefreshMu.Lock()
+		delete(h.routeRefreshSet, key)
+		h.routeRefreshMu.Unlock()
+	}
+}
+
+func (h *RefactoredHandler) runRouteRefresh(task routeRefreshTask) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.Logger.Error("💥 [路由感知异步刷新 panic] ", map[string]interface{}{
+				"domain": task.domain,
+				"qtype":  dns.TypeToString[task.qtype],
+				"panic":  fmt.Sprintf("%v", r),
+			})
+		}
+		h.routeRefreshMu.Lock()
+		delete(h.routeRefreshSet, task.key)
+		h.routeRefreshMu.Unlock()
+	}()
+
+	req := new(dns.Msg)
+	req.SetQuestion(dns.Fqdn(task.domain), task.qtype)
+	req.RecursionDesired = true
+	if task.route.qclass != 0 {
+		req.Question[0].Qclass = task.route.qclass
+	}
+
+	if task.isIP {
+		_ = h.resolveIPPipeline(req, task.domain, task.qtype, task.route)
+	} else {
+		_, _, _ = h.resolveNonIPPipeline(req, task.domain, task.qtype, task.route)
+	}
+}
+
+// lookupCacheServe 按主缓存作用域与 RFC 7871 共享基础作用域查找预打包 Wire 缓存，
+// 并校验云替换接口版本（若接口已换新 IP 则立即删除失效条目并返回未命中）。
+func (h *RefactoredHandler) lookupCacheServe(route queryRoute, domain string, qtype uint16) (Serve, bool) {
+	check := func(scope string) (Serve, bool) {
+		if scope == "" {
+			return Serve{}, false
+		}
+		s, ok := h.cacheManager.GetServeScoped(scope, domain, qtype)
+		if !ok {
+			return Serve{}, false
+		}
+		if s.IsCloud && h.cloudHandler != nil && !h.cloudHandler.IsAPIVersionCurrent(s.APIKey, s.APIVersion) {
+			h.cacheManager.DeleteScoped(scope, domain, qtype)
+			return Serve{}, false
+		}
+		return s, true
+	}
+	if s, ok := check(route.cacheScope); ok {
+		return s, true
+	}
+	if route.sharedBaseScope != "" && route.sharedBaseScope != route.cacheScope {
+		return check(route.sharedBaseScope)
+	}
+	return Serve{}, false
+}
+
+// lookupCacheMeta 按主缓存作用域与共享基础作用域查找完整缓存元数据（含 stale / 临期预取 / 云接口版本）
+func (h *RefactoredHandler) lookupCacheMeta(route queryRoute, domain string, qtype uint16) CacheHitMeta {
+	check := func(scope string) CacheHitMeta {
+		if scope == "" {
+			return CacheHitMeta{}
+		}
+		m := h.cacheManager.GetWithMetaScoped(scope, domain, qtype)
+		if !m.Hit {
+			return CacheHitMeta{}
+		}
+		if m.IsCloud && h.cloudHandler != nil && !h.cloudHandler.IsAPIVersionCurrent(m.APIKey, m.APIVersion) {
+			h.cacheManager.DeleteScoped(scope, domain, qtype)
+			return CacheHitMeta{}
+		}
+		return m
+	}
+	if m := check(route.cacheScope); m.Hit {
+		return m
+	}
+	if route.sharedBaseScope != "" && route.sharedBaseScope != route.cacheScope {
+		return check(route.sharedBaseScope)
+	}
+	return CacheHitMeta{}
+}
+
+// degradeCacheTTL 代理故障/非CN回退失败时的降级结果短缓存时长：
+// 既保证代理抖动期间不断网，又确保代理恢复后 30s 内自动切回干净结果。
+const degradeCacheTTL = 30 * time.Second
+
+// stripProxyTags 剥离上游地址中的 @proxy 标记（用于代理机自身查询，防止 10.0.0.30 ↔ 10.0.0.254 死循环）
+func stripProxyTags(upstreams []string) []string {
+	out := make([]string, len(upstreams))
+	for i, raw := range upstreams {
+		addr, weight, hasW := config.SplitUpstreamWeight(raw)
+		addr, _ = config.SplitUpstreamProxy(addr)
+		if hasW {
+			out[i] = fmt.Sprintf("%s#%d", addr, weight)
+		} else {
+			out[i] = addr
+		}
+	}
+	return out
+}
+
+// applyCleanProxyTags 为支持隧道的 clean_dns（https/tls/tcp）自动附加 @proxy 标记
+func applyCleanProxyTags(cleanDNS []string, useProxy bool) []string {
+	if !useProxy {
+		return cleanDNS
+	}
+	out := make([]string, len(cleanDNS))
+	for i, raw := range cleanDNS {
+		addr, weight, hasW := config.SplitUpstreamWeight(raw)
+		base, already := config.SplitUpstreamProxy(addr)
+		scheme, _ := config.SplitUpstreamScheme(base)
+		low := strings.ToLower(scheme)
+		if !already && (low == "https" || low == "tls" || low == "tcp") {
+			base += config.UpstreamProxySuffix
+		} else if already {
+			base = addr
+		}
+		if hasW {
+			out[i] = fmt.Sprintf("%s#%d", base, weight)
+		} else {
+			out[i] = base
+		}
+	}
+	return out
+}
+
+// resolveNonIPPipeline 非 IP 记录的单飞回源与缓存写入（防止浏览器高频 HTTPS Type 65 并发放大）
+func (h *RefactoredHandler) resolveNonIPPipeline(req *dns.Msg, domain string, qtype uint16, route queryRoute) (*dns.Msg, string, error) {
+	decision := route.decision
+	isProxyClient := h.proxyPool != nil && h.proxyPool.IsProxyHost(route.clientIP)
+	upstreams := h.upstreamsFor(domain, decision)
+	if isProxyClient {
+		upstreams = stripProxyTags(upstreams)
+	}
+	flightKey := fmt.Sprintf("nonip|%s|%s|%d|%s|%s|%t", route.cacheScope, domain, qtype, decision.DNSMode, strings.Join(upstreams, ","), isProxyClient)
+
+	v, _, shared := h.upstreamFlight.Do(flightKey, func() (interface{}, error) {
+		cfg := h.getConfig()
+		upstreamReq := applyQueryECS(req, decision, route.clientIP, cfg.AntiPollution.StripUnmatchedECS)
+		allowBackup := !decision.DisableBackupDNS
+		resp, server, err := h.queryWithFallbackOpt(upstreamReq, upstreams, decision.DNSMode, decision.QueryTimeout, allowBackup)
+		if err != nil || resp == nil {
+			if stale, ok := h.peekStaleAny(route, domain, qtype); ok {
+				return flightOutcome{resp: stale, server: "stale-fallback"}, nil
+			}
+			return flightOutcome{err: err}, nil
+		}
+		if resp.Rcode == dns.RcodeServerFailure {
+			if stale, ok := h.peekStaleAny(route, domain, qtype); ok {
+				return flightOutcome{resp: stale, server: "stale-fallback"}, nil
+			}
+		}
+		if resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError {
+			h.cacheManager.SetScoped(route.cacheScope, domain, qtype, resp, false)
+			if route.sharedBaseScope != "" && resp.Rcode == dns.RcodeSuccess {
+				if scopeBits, ok := responseECSScope(resp); ok && scopeBits == 0 {
+					h.cacheManager.SetScoped(route.sharedBaseScope, domain, qtype, resp, false)
+				}
+			}
+		}
+		return flightOutcome{resp: resp, server: server}, nil
+	})
+	out := v.(flightOutcome)
+	resp := out.resp
+	if shared && resp != nil {
+		resp = resp.Copy()
+	}
+	return resp, out.server, out.err
+}
+
+func (h *RefactoredHandler) peekStaleAny(route queryRoute, domain string, qtype uint16) (*dns.Msg, bool) {
+	if h.cacheManager == nil {
+		return nil, false
+	}
+	if resp, ok := h.cacheManager.PeekStaleScoped(route.cacheScope, domain, qtype); ok {
+		return resp, true
+	}
+	if route.sharedBaseScope != "" && route.sharedBaseScope != route.cacheScope {
+		return h.cacheManager.PeekStaleScoped(route.sharedBaseScope, domain, qtype)
+	}
+	return nil, false
+}
+
+// ipPipelineOutcome 统一 A/AAAA 单飞解析流水线的输出载体
+type ipPipelineOutcome struct {
+	resp    *dns.Msg
+	server  string
+	isCloud bool
+	isStale bool
+	anomaly string
+	err     error
+}
+
+// replaceUpstreamsFor 选择云替换域名（如 cf.xxx / cc.cloudfront.xxx）的解析上游：
+// 当主查询走的是海外/代理上游（含 @proxy 或取反海外列表）时，替换域名本身通常是托管在国内智能 DNS
+// 上的分运营商优选域名，必须优先用该分组支持 ECS 的国内 FallbackDNS（或全局非代理上游）来解析，
+// 否则把替换域名发给不支持 ECS 的海外 1.1.1.1/代理出口会拿到海外 IP 而非三网优选 IP。
+func (h *RefactoredHandler) replaceUpstreamsFor(cd ClientDecision, primaryUpstreams []string, d SplitDecision) []string {
+	hasProxy := false
+	for _, u := range primaryUpstreams {
+		if _, p := config.SplitUpstreamProxy(u); p {
+			hasProxy = true
+			break
+		}
+	}
+	if !hasProxy && !d.FromSplitList {
+		return primaryUpstreams
+	}
+	// 主查询走了海外/代理列表：优先使用分组自身的国内非代理 FallbackDNS
+	if cd.Matched && len(cd.FallbackDNS) > 0 {
+		nonProxy := make([]string, 0, len(cd.FallbackDNS))
+		for _, u := range cd.FallbackDNS {
+			if _, p := config.SplitUpstreamProxy(u); !p {
+				nonProxy = append(nonProxy, u)
+			}
+		}
+		if len(nonProxy) > 0 {
+			return nonProxy
+		}
+	}
+	if hasProxy {
+		// 未命中分组但主上游带 @proxy：回退全局非代理上游
+		if cfg := h.getConfig(); cfg != nil && len(cfg.Upstream) > 0 {
+			nonProxy := make([]string, 0, len(cfg.Upstream))
+			for _, u := range cfg.Upstream {
+				if _, p := config.SplitUpstreamProxy(u); !p {
+					nonProxy = append(nonProxy, u)
+				}
+			}
+			if len(nonProxy) > 0 {
+				return nonProxy
+			}
+		}
+	}
+	return primaryUpstreams
+}
+// 上游查询 → SERVFAIL 陈旧兜底 → 防污染检测/非CN自动回退 clean_dns → 云检测与云替换 → 原子单次写缓存。
+// 整个流水线包裹在 upstreamFlight 中，彻底消除：
+//   - 并发窗口泄露未替换云 IP；
+//   - prefer_a 补查 A 绕过云替换；
+//   - 污染响应提前写入缓存；
+//   - AAAA 云降级空响应未缓存导致二次查询穿透。
+func (h *RefactoredHandler) resolveIPPipeline(req *dns.Msg, domain string, qtype uint16, route queryRoute) ipPipelineOutcome {
+	decision := route.decision
+	clientDecision := route.clientDecision
+	// 自动防回环：若客户端 IP 就是代理池里的某台代理机（如 10.0.0.254），强制剥离 @proxy 且跳过非 CN 代理回退
+	isProxyClient := h.proxyPool != nil && h.proxyPool.IsProxyHost(route.clientIP)
+	upstreams := h.upstreamsFor(domain, decision)
+	if isProxyClient {
+		upstreams = stripProxyTags(upstreams)
+	}
+
+	flightKey := fmt.Sprintf("ip|%s|%s|%d|%s|%s|%s|%t",
+		route.cacheScope, domain, qtype, decision.DNSMode,
+		strings.Join(upstreams, ","), clientDecision.CloudReplace.EffectiveMode(), isProxyClient)
+
+	v, _, shared := h.upstreamFlight.Do(flightKey, func() (interface{}, error) {
+		cfg := h.getConfig()
+		var budgetDeadline time.Time
+		if decision.QueryTimeout > 0 {
+			budgetDeadline = time.Now().Add(decision.QueryTimeout)
+		}
+
+		upstreamReq := applyQueryECS(req, decision, route.clientIP, cfg.AntiPollution.StripUnmatchedECS)
+		allowBackup := !decision.DisableBackupDNS
+		resp, server, err := h.queryWithFallbackOpt(upstreamReq, upstreams, decision.DNSMode, decision.QueryTimeout, allowBackup)
+		if err != nil || resp == nil {
+			if stale, ok := h.peekStaleAny(route, domain, qtype); ok {
+				return ipPipelineOutcome{resp: stale, server: "stale-fallback", isStale: true}, nil
+			}
+			return ipPipelineOutcome{err: err}, nil
+		}
+		if resp.Rcode == dns.RcodeServerFailure {
+			if stale, ok := h.peekStaleAny(route, domain, qtype); ok {
+				return ipPipelineOutcome{resp: stale, server: "stale-fallback", isStale: true}, nil
+			}
+		}
+
+		// 防污染检测与回退（Bogon / 已知 GFW IP 池 / 明文无 SOA 空包 / 国内优先非 CN 自动回退 clean_dns）
+		anomaly := AnomalyNone
+		doNotCache := false
+		shortDegradeCache := false
+		if h.pollutionDetector != nil && !decision.SkipPollutionCheck {
+			antiCfg := cfg.AntiPollution
+			fromEnc := IsEncryptedUpstream(server)
+			checkNonCN := !isProxyClient && len(cfg.CleanDNS) > 0 &&
+				(decision.FallbackNonCN || (!decision.FromSplitList && antiCfg.FallbackNonCN))
+			pollRes := h.pollutionDetector.CheckResponse(domain, resp, fromEnc, checkNonCN, h.ispDB.Load())
+			if pollRes.Polluted {
+				action := antiCfg.Action
+				if action == "" {
+					action = config.PollutionActionFallback
+				}
+				metrics.Default.IncPollution(pollRes.Reason, action)
+				h.Logger.Warn("🛡️ [检测到疑似 DNS 污染] ", map[string]interface{}{
+					"rule":   "ANTI_POLLUTION_HIT",
+					"domain": domain,
+					"qtype":  dns.TypeToString[qtype],
+					"server": server,
+					"reason": pollRes.Reason,
+					"detail": pollRes.Detail,
+					"action": action,
+				})
+
+				if action == config.PollutionActionFallback && len(cfg.CleanDNS) > 0 && !slices.Equal(upstreams, cfg.CleanDNS) {
+					var rem time.Duration
+					if !budgetDeadline.IsZero() {
+						rem = time.Until(budgetDeadline)
+						if rem <= 0 {
+							rem = time.Nanosecond
+						}
+					}
+					useProxyForClean := cfg.CleanDNSUseProxy && !isProxyClient && h.proxyPool != nil && h.proxyPool.Enabled()
+					cleanTargets := applyCleanProxyTags(cfg.CleanDNS, useProxyForClean)
+					cleanResp, cleanServer, cleanErr := h.queryWithFallbackOpt(upstreamReq, cleanTargets, config.DNSModeRace, rem, false)
+					if cleanErr == nil && cleanResp != nil &&
+						(cleanResp.Rcode == dns.RcodeSuccess || cleanResp.Rcode == dns.RcodeNameError) {
+						resp = cleanResp
+						server = cleanServer
+						if pollRes.Reason == "non_cn" {
+							anomaly = AnomalyNonCNFallback
+						} else {
+							anomaly = AnomalyPollutedFallback
+						}
+					} else if pollRes.Reason == "non_cn" {
+						// 代理与 clean_dns 暂时均不可用：非 CN 降级保留国内应答并短缓存 30s，代理恢复后秒级切回 L1
+						shortDegradeCache = true
+						anomaly = AnomalyPollutedMarked
+					} else {
+						// Bogon / GFW 投毒且 clean_dns 不可用：绝不把投毒响应写入缓存
+						doNotCache = true
+						anomaly = AnomalyPollutedMarked
+					}
+				} else {
+					switch pollRes.Reason {
+					case "bogon":
+						anomaly = AnomalyBogon
+						if action != config.PollutionActionMark {
+							doNotCache = true
+						}
+					case "empty_no_soa":
+						anomaly = AnomalyEmptySuspect
+						doNotCache = true
+					default:
+						anomaly = AnomalyPollutedMarked
+						if action != config.PollutionActionMark && pollRes.Reason == "gfw_ip" {
+							doNotCache = true
+						}
+					}
+				}
+			}
+		}
+
+		// 云服务检测与替换（显式禁用云替换的分组直接跳过）
+		skipCloud := (decision.Matched && !decision.EnableCloudCheck) ||
+			clientDecision.CloudReplace.IsDisabled() ||
+			resp.Rcode != dns.RcodeSuccess ||
+			h.cloudDetector.IsReplaceDomain(domain)
+
+		if !skipCloud {
+			var detection *CloudDetectionResult
+			chainIPs := h.cnameProcessor.CollectChainIPs(resp, domain, qtype, route.cacheScope)
+			if len(chainIPs) > 0 {
+				probe := &dns.Msg{Answer: chainIPs}
+				if cfg.EnableCloudflareCheck {
+					if d := h.cloudDetector.DetectCloudflareService(probe); d.Type != CloudTypeNone {
+						detection = d
+					}
+				}
+				if detection == nil && cfg.EnableAWSCheck {
+					if d := h.cloudDetector.DetectAWSService(probe); d.Type != CloudTypeNone {
+						detection = d
+					}
+				}
+			}
+
+			if detection != nil {
+				rc := h.effectiveReplaceConfig(clientDecision)
+				replaceUpstreams := h.replaceUpstreamsFor(clientDecision, upstreams, decision)
+				replaceRoute := decision
+				if clientDecision.Matched && clientDecision.ECS.Enabled {
+					replaceRoute.Matched = true
+					replaceRoute.ECS = clientDecision.ECS
+				}
+				cRes, cErr := h.cloudHandler.BuildCloudReplacement(
+					req, domain, qtype, int(detection.Type), resp,
+					effectiveIPPrefer(cfg.IPPrefer, decision), rc,
+					ReplaceContext{
+						Scope:     route.cacheScope,
+						Route:     replaceRoute,
+						Upstreams: replaceUpstreams,
+						DNSMode:   decision.DNSMode,
+						Deadline:  budgetDeadline,
+						ClientIP:  route.clientIP,
+					},
+				)
+				if cErr == nil && cRes.Response != nil {
+					if cRes.CacheCloud && !doNotCache {
+						ttl := cRes.CacheTTL
+						if shortDegradeCache && ttl > degradeCacheTTL {
+							ttl = degradeCacheTTL
+						}
+						h.cacheManager.SetCloudResponseWithMetaScoped(
+							route.cacheScope, domain, qtype, cRes.Response,
+							int(detection.Type), ttl, cRes.APIKey, cRes.APIVersion,
+						)
+					} else if !doNotCache {
+						h.cacheManager.SetScoped(route.cacheScope, domain, qtype, cRes.Response, false)
+					}
+					return ipPipelineOutcome{
+						resp:    cRes.Response,
+						server:  server,
+						isCloud: !cRes.IsFallback,
+						anomaly: anomaly,
+					}, nil
+				}
+			}
+		}
+
+		// 非云域名（或云替换降级）：统一在此原子单次写缓存
+		if !doNotCache {
+			if shortDegradeCache {
+				h.cacheManager.SetWithTTLScoped(route.cacheScope, domain, qtype, resp, false, degradeCacheTTL)
+			} else {
+				h.cacheManager.SetScoped(route.cacheScope, domain, qtype, resp, false)
+				// RFC 7871 ScopeNetmask=0 感知：上游确认结果与客户端网段无关时，同步写入基础共享作用域
+				if route.sharedBaseScope != "" && resp.Rcode == dns.RcodeSuccess {
+					if scopeBits, ok := responseECSScope(resp); ok && scopeBits == 0 {
+						h.cacheManager.SetScoped(route.sharedBaseScope, domain, qtype, resp, false)
+					}
+				}
+			}
+		}
+
+		return ipPipelineOutcome{
+			resp:    resp,
+			server:  server,
+			anomaly: anomaly,
+		}, nil
+	})
+
+	out := v.(ipPipelineOutcome)
+	if shared && out.resp != nil {
+		out.resp = out.resp.Copy()
+	}
+	return out
+}
+
+// processNonIPQueryWithRoute 处理非IP记录类型（如NS、MX、TXT、HTTPS等）。
+// 接入有效路由缓存共享、单飞回源合并、真 Serve-Stale 与热点临期刷新。
 func (h *RefactoredHandler) processNonIPQueryWithRoute(w dns.ResponseWriter, req *dns.Msg, domain string, qtype uint16, route queryRoute) {
 	start := time.Now()
-
 	decision := route.decision
-	cacheScope := route.cacheScope
 
-	// 1. 检查缓存（快路径直接打补丁写出预打包字节；不适用时回退到深拷贝路径）
-	if s, ok := h.cacheManager.GetServeScoped(cacheScope, domain, qtype); ok {
+	// 1. 检查缓存（支持共享基础作用域、Wire 零拷贝直写、真 Serve-Stale 与临期预取）
+	if s, ok := h.lookupCacheServe(route, domain, qtype); ok {
 		h.serveCacheHit(w, req, s)
-		h.Logger.Debug("✅ [DNS查询完成-非IP记录-缓存命中] ", map[string]interface{}{
-			"domain":      domain,
-			"qtype":       dns.TypeToString[qtype],
-			"client_addr": w.RemoteAddr().String(),
-			"source":      "cache_non_ip",
-		})
-		h.recordQuery(w, querylog.Entry{
+		if s.NeedRefresh {
+			h.submitRouteRefresh(domain, qtype, route, false)
+		}
+		h.recordQueryWithTier(w, querylog.Entry{
 			Domain: domain, QType: dns.TypeToString[qtype],
 			Action: querylog.ActionCache, Rcode: dns.RcodeToString[s.Rcode],
 			Answers: s.Answers, ElapsedMS: time.Since(start).Milliseconds(),
-		})
+		}, "wire")
 		return
 	}
-	resp, hit, _, _ := h.cacheManager.GetScoped(cacheScope, domain, qtype)
-	if hit {
-		h.writeCachedResponse(w, req, resp)
-		h.Logger.Debug("✅ [DNS查询完成-非IP记录-缓存命中] ", map[string]interface{}{
-			"domain":      domain,
-			"qtype":       dns.TypeToString[qtype],
-			"client_addr": w.RemoteAddr().String(),
-			"source":      "cache_non_ip",
-		})
-		h.recordQuery(w, querylog.Entry{
+	if m := h.lookupCacheMeta(route, domain, qtype); m.Hit && m.Response != nil {
+		h.writeCachedResponse(w, req, m.Response)
+		if m.NeedRefresh {
+			h.submitRouteRefresh(domain, qtype, route, false)
+		}
+		tier := "msg"
+		if m.IsStale {
+			tier = "stale"
+		}
+		h.recordQueryWithTier(w, querylog.Entry{
 			Domain: domain, QType: dns.TypeToString[qtype],
-			Action: querylog.ActionCache, Rcode: dns.RcodeToString[resp.Rcode],
-			Answers: answersSummary(resp), ElapsedMS: time.Since(start).Milliseconds(),
-		})
+			Action: querylog.ActionCache, Rcode: dns.RcodeToString[m.Response.Rcode],
+			Answers: answersSummary(m.Response), ElapsedMS: time.Since(start).Milliseconds(),
+		}, tier)
 		return
 	}
 
-	// 2. 执行查询（不经过云服务检测和替换逻辑）；命中分流列表时按列表 ECS 策略处理副本
-	upstreams := h.upstreamsFor(domain, decision)
-	h.Logger.Debug("🎯 [路由决策] ", map[string]interface{}{
-		"domain":      domain,
-		"list":        decision.ListName,
-		"group":       route.clientDecision.Label,
-		"dns_servers": upstreams,
-		"dns_mode":    decision.DNSMode,
-	})
-	resp, server, err := h.queryWithFallback(applySplitECS(req, decision, route.clientIP), upstreams, decision.DNSMode, decision.QueryTimeout)
+	// 2. 单飞回源并缓存
+	resp, server, err := h.resolveNonIPPipeline(req, domain, qtype, route)
 	if err != nil || resp == nil {
 		h.Logger.Error("❌ [非IP记录查询失败] ", map[string]interface{}{
 			"domain":      domain,
 			"qtype":       dns.TypeToString[qtype],
-			"client_addr": w.RemoteAddr().String(),
+			"client_addr": remoteAddrStr(w),
 			"error":       err,
 		})
 		h.sendErrorResponse(w, req, dns.RcodeServerFailure)
@@ -907,12 +1533,11 @@ func (h *RefactoredHandler) processNonIPQueryWithRoute(w dns.ResponseWriter, req
 		return
 	}
 
-	// 4. 验证响应是否有效（NOERROR或NXDOMAIN均可缓存返回）
 	if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
 		h.Logger.Error("❌ [非IP记录响应无效] ", map[string]interface{}{
 			"domain":      domain,
 			"qtype":       dns.TypeToString[qtype],
-			"client_addr": w.RemoteAddr().String(),
+			"client_addr": remoteAddrStr(w),
 			"rcode":       dns.RcodeToString[resp.Rcode],
 		})
 		h.sendErrorResponse(w, req, dns.RcodeServerFailure)
@@ -925,18 +1550,7 @@ func (h *RefactoredHandler) processNonIPQueryWithRoute(w dns.ResponseWriter, req
 		return
 	}
 
-	// 5. 缓存并原样返回上游响应（不重建owner、不裁剪RRset）
-	h.cacheManager.SetScoped(cacheScope, domain, qtype, resp, false)
 	h.writeResponse(w, req, resp)
-
-	h.Logger.Debug("✅ [DNS查询完成-非IP记录] ", map[string]interface{}{
-		"domain":       domain,
-		"qtype":        dns.TypeToString[qtype],
-		"client_addr":  w.RemoteAddr().String(),
-		"source":       "non_ip",
-		"answer_count": len(resp.Answer),
-		"rcode":        dns.RcodeToString[resp.Rcode],
-	})
 
 	action, listName, mode := splitLogFields(decision)
 	h.recordQuery(w, querylog.Entry{
@@ -953,121 +1567,66 @@ func (h *RefactoredHandler) processQuery(w dns.ResponseWriter, req *dns.Msg, dom
 	h.processQueryWithRoute(w, req, domain, qtype, h.buildRoute(w, domain, scope))
 }
 
-// processQueryWithRoute 用已解析好的路由与缓存作用域处理 A/AAAA 查询。
-// route.cacheScope 在 ECS 自动模式下已按客户端推导前缀分区，缓存读写与回源必须一致使用它。
+// processQueryWithRoute 用已解析好的路由与有效缓存作用域处理 A/AAAA 查询。
 func (h *RefactoredHandler) processQueryWithRoute(w dns.ResponseWriter, req *dns.Msg, domain string, qtype uint16, route queryRoute) {
-	scope := route.scope
-	clientDecision := route.clientDecision
 	decision := route.decision
 	clientIP := route.clientIP
-	cacheScope := route.cacheScope
 
-	// 开始计时整个处理过程
 	totalTimer := h.Logger.StartTimer("total_dns_request")
 	defer totalTimer.End()
 
-	// 1. 缓存检查（使用单飞行模式避免重复查询）
-	//    快路径：域名未被标记为云服务时，直接打补丁写出预打包字节，省掉每次命中的整包深拷贝。
-	//    被任何常见类型标记为云时交回原路径（保证「域名带云标记时优先云响应」的原有语义）。
-	if s, ok := h.cacheManager.GetServeScoped(cacheScope, domain, qtype); ok {
-		if !h.cacheManager.IsDomainCloudScoped(cacheScope, domain) {
-			h.serveCacheHit(w, req, s)
-			totalTime := totalTimer.End()
-			h.Logger.Debug("✅ [DNS查询完成-缓存命中] ", map[string]interface{}{
-				"domain":      domain,
-				"qtype":       dns.TypeToString[qtype],
-				"client_addr": w.RemoteAddr().String(),
-				"source":      "cache_normal",
-				"total_time":  totalTime,
-			})
-			h.recordQuery(w, querylog.Entry{
-				Domain: domain, QType: dns.TypeToString[qtype],
-				Action: querylog.ActionCache, Rcode: dns.RcodeToString[s.Rcode],
-				Answers: s.Answers, ElapsedMS: totalTime.Milliseconds(),
-			})
-			return
+	// 1. 缓存命中快路径（统一支持普通响应与云替换响应的 Wire 零拷贝直写，彻底消除 5 次 IsDomainCloud 锁查）
+	if s, ok := h.lookupCacheServe(route, domain, qtype); ok {
+		h.serveCacheHit(w, req, s)
+		if s.NeedRefresh {
+			h.submitRouteRefresh(domain, qtype, route, true)
 		}
-	}
-	resp, hit, _, _ := h.cacheManager.GetWithFlightScoped(cacheScope, domain, qtype)
-	if hit {
-		// 检查域名级别的云服务状态，确保A/AAAA记录处理一致性
-		if h.cacheManager.IsDomainCloudScoped(cacheScope, domain) {
-			// 云域名：返回云替换响应缓存
-			if cloudResp, cloudHit, _ := h.cacheManager.GetCloudResponseScoped(cacheScope, domain, qtype); cloudHit {
-				h.writeCachedResponse(w, req, cloudResp)
-				totalTime := totalTimer.End()
-				h.Logger.Debug("✅ [DNS查询完成-缓存命中-云域名] ", map[string]interface{}{
-					"domain":      domain,
-					"qtype":       dns.TypeToString[qtype],
-					"client_addr": w.RemoteAddr().String(),
-					"source":      "cache_cloud",
-					"total_time":  totalTime,
-				})
-				h.recordQuery(w, querylog.Entry{
-					Domain: domain, QType: dns.TypeToString[qtype],
-					Action: querylog.ActionCache, Rcode: dns.RcodeToString[cloudResp.Rcode],
-					Answers: answersSummary(cloudResp), ElapsedMS: totalTime.Milliseconds(),
-				})
-				return
-			}
-		} else {
-			// 普通域名缓存命中：resp已是递减TTL后的副本，出口只压上限、不再抬下限
-			h.writeCachedResponse(w, req, resp)
-			totalTime := totalTimer.End()
-			h.Logger.Debug("✅ [DNS查询完成-缓存命中] ", map[string]interface{}{
-				"domain":      domain,
-				"qtype":       dns.TypeToString[qtype],
-				"client_addr": w.RemoteAddr().String(),
-				"source":      "cache_normal",
-				"total_time":  totalTime,
-			})
-			h.recordQuery(w, querylog.Entry{
-				Domain: domain, QType: dns.TypeToString[qtype],
-				Action: querylog.ActionCache, Rcode: dns.RcodeToString[resp.Rcode],
-				Answers: answersSummary(resp), ElapsedMS: totalTime.Milliseconds(),
-			})
-			return
-		}
-	}
-
-	// 2. 分流决策已在上方提前解析（缓存需要按 ECS 推导前缀分区），这里只做日志摘要
-	ecs := ecsSummaryFor(req, decision, clientIP)
-
-	// 总超时预算的截止时间：主查询与后续云替换回源共用同一份预算，
-	// 避免「主查询一份 + 替换域名一份」把单次请求耗时翻倍。
-	var budgetDeadline time.Time
-	if decision.QueryTimeout > 0 {
-		budgetDeadline = time.Now().Add(decision.QueryTimeout)
-	}
-
-	// 回源前才解析上游（缓存命中路径不需要），并只在这一处打印路由决策
-	upstreams := h.upstreamsFor(domain, decision)
-	h.Logger.Debug("🎯 [路由决策] ", map[string]interface{}{
-		"domain":       domain,
-		"list":         decision.ListName,
-		"group":        clientDecision.Label,
-		"dns_servers":  upstreams,
-		"dns_mode":     decision.DNSMode,
-		"query_budget": decision.QueryTimeout.String(),
-	})
-
-	// 计时上游查询
-	upstreamTimer := h.Logger.StartTimer("upstream_query")
-
-	// 3. 代理查询上游DNS服务器（按列表解析模式：竞速 / 串行故障转移；全部失败回退 BackupDNS）
-	//    命中分流列表时按列表 ECS 策略处理请求副本（剥离客户端 ECS / 注入本地 ECS）
-	resp, server, err := h.proxyQueryWithCaching(applySplitECS(req, decision, clientIP), upstreams, domain, qtype, decision.DNSMode, cacheScope, decision.QueryTimeout)
-	upstreamTime := upstreamTimer.End()
-
-	if err != nil || resp == nil {
 		totalTime := totalTimer.End()
+		tier := "wire"
+		if s.IsCloud {
+			tier = "cloud"
+		}
+		h.recordQueryWithTier(w, querylog.Entry{
+			Domain: domain, QType: dns.TypeToString[qtype],
+			Action: querylog.ActionCache, Rcode: dns.RcodeToString[s.Rcode],
+			Answers: s.Answers, ElapsedMS: totalTime.Milliseconds(),
+		}, tier)
+		return
+	}
+
+	// 2. 缓存慢路径（含 RFC 8767 宽限旧值 Serve-Stale 与不可预打包兜底对象）
+	if m := h.lookupCacheMeta(route, domain, qtype); m.Hit && m.Response != nil {
+		h.writeCachedResponse(w, req, m.Response)
+		if m.NeedRefresh {
+			h.submitRouteRefresh(domain, qtype, route, true)
+		}
+		totalTime := totalTimer.End()
+		tier := "msg"
+		if m.IsStale {
+			tier = "stale"
+		} else if m.IsCloud {
+			tier = "cloud"
+		}
+		h.recordQueryWithTier(w, querylog.Entry{
+			Domain: domain, QType: dns.TypeToString[qtype],
+			Action: querylog.ActionCache, Rcode: dns.RcodeToString[m.Response.Rcode],
+			Answers: answersSummary(m.Response), ElapsedMS: totalTime.Milliseconds(),
+		}, tier)
+		return
+	}
+
+	// 3. 缓存未命中：进入统一单飞流水线（上游查询 → 防污染/非CN回退 → 云检测与替换 → 原子单次写缓存）
+	ecs := ecsSummaryFor(req, decision, clientIP)
+	out := h.resolveIPPipeline(req, domain, qtype, route)
+	totalTime := totalTimer.End()
+
+	if out.err != nil || out.resp == nil {
 		h.Logger.Error("❌ [上游域名查询失败，请检查上游] ", map[string]interface{}{
-			"domain":        domain,
-			"qtype":         dns.TypeToString[qtype],
-			"client_addr":   w.RemoteAddr().String(),
-			"error":         err,
-			"total_time":    totalTime,
-			"upstream_time": upstreamTime,
+			"domain":      domain,
+			"qtype":       dns.TypeToString[qtype],
+			"client_addr": remoteAddrStr(w),
+			"error":       out.err,
+			"total_time":  totalTime,
 		})
 		h.sendErrorResponse(w, req, dns.RcodeServerFailure)
 		h.recordQuery(w, querylog.Entry{
@@ -1079,112 +1638,35 @@ func (h *RefactoredHandler) processQueryWithRoute(w dns.ResponseWriter, req *dns
 		return
 	}
 
-	// 4. 云服务检测：沿CNAME链收集IP仅用于内部检测，不改写客户端响应
-	var detection *CloudDetectionResult
-	isCloud := false
-
-	if decision.Matched && !decision.EnableCloudCheck {
-		h.Logger.Debug("⏭️ 跳过云服务检测（分流列表未开启云检测）", map[string]interface{}{
-			"domain": domain,
-			"list":   decision.ListName,
-		})
-	} else if !h.cloudDetector.IsReplaceDomain(domain) {
-		chainIPs := h.cnameProcessor.CollectChainIPs(resp, domain, qtype, cacheScope)
-		if len(chainIPs) > 0 {
-			probe := &dns.Msg{Answer: chainIPs}
-			if h.getConfig().EnableCloudflareCheck {
-				if d := h.cloudDetector.DetectCloudflareService(probe); d.Type != CloudTypeNone {
-					detection = d
-					isCloud = true
-				}
-			}
-			if !isCloud && h.getConfig().EnableAWSCheck {
-				if d := h.cloudDetector.DetectAWSService(probe); d.Type != CloudTypeNone {
-					detection = d
-					isCloud = true
-				}
-			}
-		}
+	if out.isStale {
+		h.writeCachedResponse(w, req, out.resp)
+		h.recordQueryWithTier(w, querylog.Entry{
+			Domain: domain, QType: dns.TypeToString[qtype],
+			Action: querylog.ActionCache, ListName: decision.ListName, DNS: out.server,
+			Rcode: rcodeName(out.resp), Answers: answersSummary(out.resp),
+			ElapsedMS: totalTime.Milliseconds(),
+		}, "stale")
+		return
 	}
 
-	if isCloud && detection != nil {
-		rc := h.effectiveReplaceConfig(clientDecision)
-		effectiveDomain := rc.CFDomain
-		if CloudType(detection.Type) == CloudTypeAWS {
-			effectiveDomain = rc.AWSDomain
-		}
-		h.Logger.Debug("☁️ [云域名检测到，开始替换处理] ", map[string]interface{}{
-			"domain":         domain,
-			"cloud_type":     detection.Type,
-			"replace_domain": effectiveDomain,
-			"scope":          scope,
-			"group_override": clientDecision.CloudReplace.Override,
-		})
+	h.writeResponse(w, req, out.resp)
 
-		// 云替换内部会自行写响应（与查询路径一致的缓存与出口处理）
-		// 替换域名的回源与主查询走同一条线路：同一上游集合、同一解析模式、同一套 ECS 语义，
-		// 否则会按代理出口位置解析到错线路的替换 IP
-		finalResp, _ := h.cloudHandler.HandleCloudReplacement(w, req, domain, qtype, int(detection.Type), resp,
-			effectiveIPPrefer(h.getConfig().IPPrefer, decision),
-			rc, ReplaceContext{
-				Scope:     cacheScope,
-				Route:     decision,
-				Upstreams: upstreams,
-				DNSMode:   decision.DNSMode,
-				Deadline:  budgetDeadline,
-				ClientIP:  clientIP,
-			})
-		totalTime := totalTimer.End()
-		h.Logger.Debug("✅ [DNS查询完成-云域名替换] ", map[string]interface{}{
-			"domain":        domain,
-			"qtype":         dns.TypeToString[qtype],
-			"client_addr":   w.RemoteAddr().String(),
-			"source":        "cloud_replacement",
-			"total_time":    totalTime,
-			"upstream_time": upstreamTime,
-		})
+	if out.isCloud {
 		h.recordQuery(w, querylog.Entry{
 			Domain: domain, QType: dns.TypeToString[qtype],
-			Action: querylog.ActionCloud, ListName: decision.ListName, DNS: server, DNSMode: decision.DNSMode,
-			ECS: ecs, Rcode: rcodeName(finalResp), Answers: answersSummary(finalResp),
+			Action: querylog.ActionCloud, ListName: decision.ListName, DNS: out.server, DNSMode: decision.DNSMode,
+			ECS: ecs, Rcode: rcodeName(out.resp), Answers: answersSummary(out.resp), Anomaly: out.anomaly,
 			ElapsedMS: totalTime.Milliseconds(),
 			BudgetMS:  decision.QueryTimeout.Milliseconds(),
 		})
 		return
 	}
 
-	// 5. 非云域名：原样返回上游响应（owner、RRset完整保留）
-	h.writeResponse(w, req, resp)
-
-	// 检查域名是否命中分流列表
-	isDomainCloud := h.cacheManager.IsDomainCloudScoped(cacheScope, domain)
-
-	var logSource string
-	if isDomainCloud {
-		logSource = "cloud"
-	} else if decision.Matched {
-		logSource = decision.ListName
-	} else {
-		logSource = "normal"
-	}
-
-	totalTime := totalTimer.End()
-	h.Logger.Debug("✅ [DNS查询完成] ", map[string]interface{}{
-		"domain":        domain,
-		"qtype":         dns.TypeToString[qtype],
-		"client_addr":   w.RemoteAddr().String(),
-		"source":        logSource,
-		"answer_count":  len(resp.Answer),
-		"total_time":    totalTime,
-		"upstream_time": upstreamTime,
-	})
-
-	// 记录解析日志：命中的分流列表、实际应答的上游、解析模式与最终结果
 	action, listName, mode := splitLogFields(decision)
 	h.recordQuery(w, querylog.Entry{
 		Domain: domain, QType: dns.TypeToString[qtype],
-		Action: action, ListName: listName, DNS: server, DNSMode: mode,
-		ECS: ecs, Rcode: rcodeName(resp), Answers: answersSummary(resp),
+		Action: action, ListName: listName, DNS: out.server, DNSMode: mode,
+		ECS: ecs, Rcode: rcodeName(out.resp), Answers: answersSummary(out.resp), Anomaly: out.anomaly,
 		ElapsedMS: totalTime.Milliseconds(),
 		BudgetMS:  decision.QueryTimeout.Milliseconds(),
 	})
@@ -1387,13 +1869,19 @@ func (h *RefactoredHandler) sendErrorResponse(w dns.ResponseWriter, req *dns.Msg
 	h.writeResponse(w, req, resp)
 }
 
-// GetStats 获取统计信息
+// GetStats 获取统计信息（含缓存与上游/代理池健康度快照）
 func (h *RefactoredHandler) GetStats() map[string]interface{} {
 	cacheStats := h.cacheManager.GetStats(false)
-
-	return map[string]interface{}{
+	out := map[string]interface{}{
 		"cache": cacheStats,
 	}
+	if h.proxyPool != nil {
+		out["proxies"] = h.proxyPool.Snapshot()
+	}
+	if opt, ok := h.queryOptimizer.(*SimpleModernOptimizer); ok {
+		out["upstreams"] = opt.HealthSnapshot()
+	}
+	return out
 }
 
 // GetCacheManager 获取缓存管理器
@@ -1435,6 +1923,7 @@ func (h *RefactoredHandler) Close() {
 	h.cancel()
 
 	h.stopSourceAutoUpdate()
+	h.stopRouteRefreshWorkers()
 	h.sourceMu.Lock()
 	h.ispDB.Store(nil)
 	h.ispDBDir = ""
@@ -1494,7 +1983,7 @@ func (h *RefactoredHandler) upstreamsFor(domain string, d SplitDecision) []strin
 
 // effectiveReplaceConfig 计算本次生效的云替换目标：命中分组且开启覆写时用分组自带值，否则用全局
 func (h *RefactoredHandler) effectiveReplaceConfig(cd ClientDecision) ReplaceConfig {
-	if cd.CloudReplace.Override {
+	if cd.CloudReplace.IsOverride() {
 		return ReplaceConfig{
 			CFDomain:  cd.CloudReplace.CFDomain,
 			AWSDomain: cd.CloudReplace.AWSDomain,
@@ -1577,17 +2066,20 @@ func (h *RefactoredHandler) resolveRoute(domain string, cd ClientDecision, verbo
 	if len(upstreams) == 0 {
 		upstreams = h.getConfig().Upstream
 	}
-	// 兜底查询按分组配置的解析模式 / A-AAAA 偏好 / ECS 策略处理
-	// EnableCloudCheck 置 true：分组兜底路径默认执行云检测（不与分流列表的云检测开关相关）
+	// 兜底查询按分组配置的解析模式 / A-AAAA 偏好 / ECS / 防污染策略处理
+	// EnableCloudCheck 置 true：分组兜底路径默认执行云检测（若分组 CloudReplace 设为 disable 则由流水线跳过）
 	d := SplitDecision{
-		Matched:          true,
-		DNS:              upstreams,
-		DNSMode:          normDNSMode(cd.DNSMode),
-		QueryTimeout:     h.effectiveQueryTimeout(cd.QueryTimeout),
-		ListName:         cd.Label,
-		EnableCloudCheck: true,
-		IPPrefer:         cd.IPPrefer,
-		ECS:              cd.ECS,
+		Matched:            true,
+		DNS:                upstreams,
+		DNSMode:            normDNSMode(cd.DNSMode),
+		QueryTimeout:       h.effectiveQueryTimeout(cd.QueryTimeout),
+		ListName:           cd.Label,
+		EnableCloudCheck:   true,
+		IPPrefer:           cd.IPPrefer,
+		ECS:                cd.ECS,
+		DisableBackupDNS:   cd.DisableBackupDNS,
+		FallbackNonCN:      cd.FallbackNonCN,
+		SkipPollutionCheck: cd.SkipPollutionCheck,
 	}
 	if verbose {
 		h.Logger.Debug("🎯 [客户端分组命中，分流未命中走兜底 DNS] ", map[string]interface{}{

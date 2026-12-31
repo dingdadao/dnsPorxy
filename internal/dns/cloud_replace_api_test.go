@@ -226,3 +226,15 @@ func TestResolveReplaceIPsFallsBackToDomainWhenAPIFails(t *testing.T) {
 		t.Fatalf("应回退到替换域名的 A 记录，实际 %v", v4)
 	}
 }
+
+func TestParseReplaceAPIIPsJSON(t *testing.T) {
+	body := `[{"ip":"104.16.197.41","port":443},{"ip":"104.16.140.0","port":443},{"ip":"104.16.197.41","port":443}]`
+	got := parseReplaceAPIIPs(body, 2)
+	if len(got) != 2 || got[0].String() != "104.16.197.41" || got[1].String() != "104.16.140.0" {
+		t.Fatalf("JSON 对象数组解析失败: %v", got)
+	}
+	got2 := parseReplaceAPIIPs(`["104.24.64.153:443","104.18.23.247"]`, 2)
+	if len(got2) != 2 || got2[0].String() != "104.24.64.153" || got2[1].String() != "104.18.23.247" {
+		t.Fatalf("JSON 字符串数组解析失败: %v", got2)
+	}
+}

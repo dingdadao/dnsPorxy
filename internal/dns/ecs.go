@@ -120,6 +120,73 @@ func ecsDesc(msg *dns.Msg) string {
 	return fmt.Sprintf("%s/%d", s.Address.String(), s.SourceNetmask)
 }
 
+// applyQueryECS 准备发往上游的请求：
+//   - 命中分流列表/分组兜底（d.Matched）→ 按该策略注入或剥离 ECS；
+//   - 未命中任何列表（!d.Matched）→ 若 stripUnmatched=true，则剥离客户端自带 ECS，
+//     防止外部客户端携带异地 ECS 污染全局共享缓存（防串味与缓存放大）。
+func applyQueryECS(req *dns.Msg, d SplitDecision, clientIP netip.Addr, stripUnmatched bool) *dns.Msg {
+	if d.Matched {
+		return applySplitECS(req, d, clientIP)
+	}
+	if !stripUnmatched || findSubnet(req) == nil {
+		return req
+	}
+	out := req.Copy()
+	applyECS(out, nil)
+	return out
+}
+
+// responseECSScope 读取上游响应 OPT 中 EDNS0_SUBNET 的 ScopeNetmask（RFC 7871 §6）。
+// 返回 (scopeBits, true) 表示上游显式声明了结果适用掩码（0 表示全球/全网统一结果）。
+func responseECSScope(resp *dns.Msg) (int, bool) {
+	s := findSubnet(resp)
+	if s == nil {
+		return 0, false
+	}
+	return int(s.SourceScope), true
+}
+
+// effectiveCacheScope 计算一次查询的有效缓存作用域与可选的共享基础作用域：
+//  1. 命中域名分流列表（d.FromSplitList）：
+//     当客户端分组未覆写该列表的 ECS / 云替换目标时，对内（lan）与对外（三网/其他）
+//     自动共享同一份 "list:<ListName>" 缓存，避免多组重复回源与内存翻倍；
+//     若分组覆写了 ECS 或在开启云检测的列表上覆写/禁用了云替换，则叠加最小隔离后缀。
+//  2. 未命中域名分流列表（走分组兜底或全局上游）：
+//     按客户端分组 scope 隔离（lan / telecom / unicom / cmcc / other / c:<name> / "-"）。
+//  3. 开启 ECS Auto 模式且成功推导前缀时，叠加 "|ecs:<prefix>"，同时返回专用全局共享作用域
+//     "<base>|ecs:0"，供上游返回 RFC 7871 ScopeNetmask=0 时写入全网共享缓存；
+//     刻意与裸 <base> 隔离，防止内网（LAN）无 ECS 的出口解析结果串味到公网三网 ECS 查询。
+func effectiveCacheScope(clientScope string, cd ClientDecision, d SplitDecision, clientIP netip.Addr) (primaryScope, sharedBaseScope string) {
+	base := clientScope
+	if base == "" {
+		base = "-"
+	}
+	if d.FromSplitList && d.ListName != "" {
+		base = "list:" + d.ListName
+		// 若分组对分流列表覆写了手动 ECS，需隔离（Auto 模式本身会在下方叠加 |ecs:<prefix>）
+		if cd.Matched && cd.ECS.Enabled && !cd.ECS.Auto {
+			if p, ok := cd.ECS.Resolve(); ok {
+				base += "|gecs:" + p.String()
+			}
+		}
+		// 仅当该列表开启云检测且分组改变了云替换模式时，隔离云替换结果
+		if d.EnableCloudCheck && cd.Matched {
+			switch cd.CloudReplace.EffectiveMode() {
+			case "disable":
+				base += "|cr:off"
+			case "override":
+				base += "|cr:" + cd.Scope
+			}
+		}
+	}
+
+	if d.Matched && d.ECS.Enabled && d.ECS.Auto {
+		if p, ok := d.ECS.ResolveFrom(clientIP); ok {
+			return base + "|ecs:" + p.String(), base + "|ecs:0"
+		}
+	}
+	return base, ""
+}
 // cacheScopeFor 在客户端线路 scope 的基础上，为 ECS 自动模式再叠加一层「推导前缀」分区。
 //
 // 背景：ecs.auto 按真实客户端 IP 推导待注入的 ECS 前缀，同一个域名在 203.0.113.0/24 与

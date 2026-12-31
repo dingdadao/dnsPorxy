@@ -18,6 +18,13 @@ type captureWriter struct {
 }
 
 func (c *captureWriter) WriteMsg(m *dns.Msg) error { c.msg = m; return nil }
+func (c *captureWriter) Write(b []byte) (int, error) {
+	m := new(dns.Msg)
+	if err := m.Unpack(b); err == nil {
+		c.msg = m
+	}
+	return len(b), nil
+}
 
 // startEmptyUpstream 启动总是返回空 NOERROR 的假上游（模拟纯 v6 域名：解析不出 A 记录）
 func startEmptyUpstream(t *testing.T) string {
